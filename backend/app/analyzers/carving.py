@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import bz2
+import errno
 import gzip
 import hashlib
 import lzma
@@ -10,13 +11,17 @@ import os
 import re
 import shutil
 import signal
+import socket
 import stat
 import struct
+import subprocess
 import tarfile
 import tempfile
 import threading
+import uuid
 import zipfile
 import zlib
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -34,7 +39,51 @@ DEFAULT_MAX_RECURSION_DEPTH = 3
 DEFAULT_MAX_COMPRESSION_RATIO = 100
 DEFAULT_RATIO_CHECK_MIN_BYTES = 1024 * 1024  # 1 MiB threshold before ratio check
 _STREAM_CHUNK_BYTES = 64 * 1024
-_WATCH_POLL_SECONDS = 0.01
+_WATCH_POLL_SECONDS = 0.001
+_FUSE_KERNEL_VERSION = 7
+_FUSE_KERNEL_MINOR_VERSION = 23
+_FUSE_LOOKUP = 1
+_FUSE_FORGET = 2
+_FUSE_GETATTR = 3
+_FUSE_SETATTR = 4
+_FUSE_SYMLINK = 6
+_FUSE_MKNOD = 8
+_FUSE_MKDIR = 9
+_FUSE_UNLINK = 10
+_FUSE_RMDIR = 11
+_FUSE_RENAME = 12
+_FUSE_LINK = 13
+_FUSE_OPEN = 14
+_FUSE_READ = 15
+_FUSE_WRITE = 16
+_FUSE_STATFS = 17
+_FUSE_RELEASE = 18
+_FUSE_FSYNC = 20
+_FUSE_SETXATTR = 21
+_FUSE_GETXATTR = 22
+_FUSE_LISTXATTR = 23
+_FUSE_REMOVEXATTR = 24
+_FUSE_FLUSH = 25
+_FUSE_INIT = 26
+_FUSE_OPENDIR = 27
+_FUSE_READDIR = 28
+_FUSE_RELEASEDIR = 29
+_FUSE_FSYNCDIR = 30
+_FUSE_ACCESS = 34
+_FUSE_CREATE = 35
+_FUSE_DESTROY = 38
+_FUSE_BATCH_FORGET = 42
+_FUSE_FALLOCATE = 43
+_FUSE_RENAME2 = 45
+_FATTR_MODE = 1 << 0
+_FATTR_SIZE = 1 << 3
+_FUSE_IN_HDR_FMT = "<IIQQIIIHH"
+_FUSE_IN_HDR_SIZE = struct.calcsize(_FUSE_IN_HDR_FMT)
+_FUSE_OUT_HDR_FMT = "<IiQ"
+_FUSE_OUT_HDR_SIZE = struct.calcsize(_FUSE_OUT_HDR_FMT)
+_FUSE_ATTR_FMT = "<QQQQQQIIIIIIIIII"
+_FUSE_ATTR_OUT_FMT = "<QII" + _FUSE_ATTR_FMT[1:]
+_FUSE_ENTRY_OUT_FMT = "<QQQQII" + _FUSE_ATTR_FMT[1:]
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 _BINWALK_SIG_RE = re.compile(
@@ -693,43 +742,752 @@ def _matches_input_image_type(suffix: str, input_mime: str) -> bool:
     return ext in expected
 
 
-def _kill_direct_child_sessions() -> None:
-    """Force-terminate any active child process groups spawned via ``run_tool``."""
+def _pgid_for_pid(pid: int) -> tuple[int, int] | None:
+    """Return ``(ppid, pgid)`` for *pid* from ``/proc/<pid>/stat``, or ``None``."""
+    if os.name != "posix" or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen == -1:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) < 3:
+        return None
+    try:
+        return int(fields[1]), int(fields[2])
+    except ValueError:
+        return None
+
+
+def _list_direct_child_pids() -> set[int]:
+    """Snapshot current direct child PIDs of this process."""
     if os.name != "posix":
-        return
+        return set()
     proc_root = Path("/proc")
     if not proc_root.is_dir():
-        return
-
+        return set()
     my_pid = os.getpid()
-    my_pgrp = -1
-    with suppress(OSError):
-        my_pgrp = os.getpgid(0)
-
+    pids: set[int] = set()
     for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
         pid = int(entry.name)
         if pid == my_pid:
             continue
-        try:
-            raw = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
-        except OSError:
+        info = _pgid_for_pid(pid)
+        if info is not None and info[0] == my_pid:
+            pids.add(pid)
+    return pids
+
+
+def _pid_belongs_to_tool(
+    pid: int,
+    *,
+    tool_cwd: Path,
+    watch_dir: Path,
+    backing_dir: Path | None,
+) -> bool:
+    """Return True only if *pid* belongs to the active tool invocation (no FUSE VFS calls)."""
+    proc_entry = Path(f"/proc/{pid}")
+    with suppress(OSError):
+        proc_cwd = Path(os.path.normpath(os.readlink(proc_entry / "cwd")))
+        if proc_cwd.is_relative_to(tool_cwd):
+            return True
+    fd_dir = proc_entry / "fd"
+    with suppress(OSError):
+        for fd_link in fd_dir.iterdir():
+            with suppress(OSError):
+                target = Path(os.path.normpath(os.readlink(fd_link)))
+                if target.is_relative_to(watch_dir):
+                    return True
+                if backing_dir is not None and target.is_relative_to(backing_dir):
+                    return True
+    with suppress(OSError):
+        cmdline = (proc_entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode(
+            "utf-8", errors="ignore"
+        )
+        if str(watch_dir) in cmdline:
+            return True
+    return False
+
+
+def _discover_tool_pgids(
+    pre_existing_pids: set[int],
+    *,
+    tool_cwd: Path,
+    watch_dir: Path,
+    backing_dir: Path | None,
+) -> set[int]:
+    """Identify process groups spawned for the active tool invocation only."""
+    if os.name != "posix":
+        return set()
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return set()
+
+    my_pid = os.getpid()
+    my_pgrp = -1
+    with suppress(OSError):
+        my_pgrp = os.getpgid(0)
+
+    pgids: set[int] = set()
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
             continue
-        rparen = raw.rfind(")")
-        if rparen == -1:
+        pid = int(entry.name)
+        if pid == my_pid or pid in pre_existing_pids:
             continue
-        fields = raw[rparen + 2 :].split()
-        if len(fields) < 3:
+        info = _pgid_for_pid(pid)
+        if info is None:
             continue
-        try:
-            ppid = int(fields[1])
-            pgrp = int(fields[2])
-        except ValueError:
+        ppid, pgrp = info
+        if ppid != my_pid or pgrp <= 0 or pgrp == my_pgrp:
             continue
-        if ppid == my_pid and pgrp > 0 and pgrp != my_pgrp:
+        if _pid_belongs_to_tool(
+            pid,
+            tool_cwd=tool_cwd,
+            watch_dir=watch_dir,
+            backing_dir=backing_dir,
+        ):
+            pgids.add(pgrp)
+    return pgids
+
+
+def _kill_tracked_process_groups(tracked_pgids: set[int]) -> None:
+    """Terminate only tracked offending tool process groups via ``SIGKILL``."""
+    if os.name != "posix" or not tracked_pgids:
+        return
+    my_pgrp = -1
+    with suppress(OSError):
+        my_pgrp = os.getpgid(0)
+    for pgid in list(tracked_pgids):
+        if pgid > 0 and pgid != my_pgrp:
             with suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(pgrp, signal.SIGKILL)
+                os.killpg(pgid, signal.SIGKILL)
+
+
+def _pack_fuse_attr(st: os.stat_result, nodeid: int) -> bytes:
+    atime_ns = st.st_atime_ns
+    mtime_ns = st.st_mtime_ns
+    ctime_ns = st.st_ctime_ns
+    return struct.pack(
+        _FUSE_ATTR_FMT,
+        nodeid,
+        st.st_size,
+        st.st_blocks,
+        atime_ns // 1_000_000_000,
+        mtime_ns // 1_000_000_000,
+        ctime_ns // 1_000_000_000,
+        atime_ns % 1_000_000_000,
+        mtime_ns % 1_000_000_000,
+        ctime_ns % 1_000_000_000,
+        st.st_mode,
+        st.st_nlink,
+        st.st_uid,
+        st.st_gid,
+        st.st_rdev,
+        4096,
+        0,
+    )
+
+
+class _QuotaFuseMount:
+    """Userspace FUSE passthrough enforcing hard storage and file-count caps live."""
+
+    def __init__(
+        self,
+        *,
+        mountpoint: Path,
+        backing: Path,
+        max_bytes: int,
+        max_files: int,
+        skip_names: frozenset[str],
+        budget: ExtractionBudget,
+        tool: str,
+        on_violation: Callable[[int], None],
+    ) -> None:
+        self.mountpoint = mountpoint
+        self.backing = backing
+        self.max_bytes = max(0, max_bytes)
+        self.max_files = max(0, max_files)
+        self.skip_names = skip_names
+        self.budget = budget
+        self.tool = tool
+        self.on_violation = on_violation
+
+        self.lock = threading.Lock()
+        self.node_to_rel: dict[int, str] = {1: ""}
+        self.rel_to_node: dict[str, int] = {"": 1}
+        self.next_nodeid = 2
+        self.fds: dict[int, tuple[int, str, bool]] = {}
+        self.dir_handles: dict[int, list[tuple[int, str, int]]] = {}
+        self.next_fh = 1
+        self.file_sizes: dict[str, int] = {}
+        self.stored_bytes = 0
+        self.peak_bytes = 0
+        self.tripped = False
+        self.observed_pgids: set[int] = set()
+        self.my_pgrp = -1
+        with suppress(OSError):
+            self.my_pgrp = os.getpgid(0)
+
+        self.fuse_fd = -1
+        self.fm_bin = shutil.which("fusermount3") or shutil.which("fusermount")
+        self.thread: threading.Thread | None = None
+        self.ready = threading.Event()
+        self.stop = False
+
+    def start(self) -> bool:
+        """Mount the hard-quota FUSE layer at ``self.mountpoint`` if supported."""
+        if os.name != "posix" or self.fm_bin is None or not Path("/dev/fuse").exists():
+            return False
+
+        s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            env = dict(os.environ, _FUSE_COMMFD=str(s2.fileno()))
+            proc = subprocess.Popen(
+                [self.fm_bin, "--", str(self.mountpoint)],
+                pass_fds=(s2.fileno(),),
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            s2.close()
+            _msg, ancdata, _flags, _addr = s1.recvmsg(1, socket.CMSG_SPACE(4))
+            rc = proc.wait(timeout=5.0)
+            if rc != 0 or not ancdata:
+                return False
+            _lvl, _tp, cmsg_data = ancdata[0]
+            self.fuse_fd = struct.unpack("i", cmsg_data[:4])[0]
+        except (OSError, subprocess.SubprocessError):
+            with suppress(OSError):
+                s2.close()
+            return False
+        finally:
+            with suppress(OSError):
+                s1.close()
+
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+        if not self.ready.wait(timeout=5.0):
+            self.close()
+            return False
+        return True
+
+    def close(self) -> None:
+        """Unmount ``self.mountpoint`` and join the FUSE server thread."""
+        self.stop = True
+        if self.fm_bin is not None:
+            res = subprocess.run(
+                [self.fm_bin, "-u", str(self.mountpoint)],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode != 0:
+                subprocess.run(
+                    [self.fm_bin, "-u", "-z", str(self.mountpoint)],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
+        for fd, _, _ in list(self.fds.values()):
+            with suppress(OSError):
+                os.close(fd)
+        self.fds.clear()
+        if self.fuse_fd >= 0:
+            with suppress(OSError):
+                os.close(self.fuse_fd)
+            self.fuse_fd = -1
+
+    def _get_node(self, rel: str) -> int:
+        nid = self.rel_to_node.get(rel)
+        if nid is None:
+            nid = self.next_nodeid
+            self.next_nodeid += 1
+            self.rel_to_node[rel] = nid
+            self.node_to_rel[nid] = rel
+        return nid
+
+    def _path_for_node(self, nodeid: int) -> tuple[str, Path]:
+        rel = self.node_to_rel[nodeid]
+        return rel, (self.backing / rel if rel else self.backing)
+
+    def _record_caller_pid(self, pid: int) -> None:
+        if pid <= 0:
+            return
+        info = _pgid_for_pid(pid)
+        if info is not None and info[1] > 0 and info[1] != self.my_pgrp:
+            self.observed_pgids.add(info[1])
+
+    def _is_external_caller(self, pid: int) -> bool:
+        if pid <= 0 or pid == os.getpid():
+            return False
+        info = _pgid_for_pid(pid)
+        return info is not None and info[1] != self.my_pgrp
+
+    def _trip_violation(self, kind: str, message: str, pid: int, path: str = "") -> None:
+        self.tripped = True
+        self.budget.record_warning(kind, message, path=path)
+        self.on_violation(pid)
+
+    def _reply(self, unique: int, err: int = 0, payload: bytes = b"") -> None:
+        hdr = struct.pack(
+            _FUSE_OUT_HDR_FMT,
+            _FUSE_OUT_HDR_SIZE + len(payload),
+            -err if err > 0 else err,
+            unique,
+        )
+        os.write(self.fuse_fd, hdr + payload)
+
+    def _serve(self) -> None:
+        buf_size = 1024 * 1024 + 4096
+        while not self.stop:
+            try:
+                data = os.read(self.fuse_fd, buf_size)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                break
+            if not data or len(data) < _FUSE_IN_HDR_SIZE:
+                break
+            length, opcode, unique, nodeid, _uid, _gid, pid, _ext, _pad = struct.unpack_from(
+                _FUSE_IN_HDR_FMT, data, 0
+            )
+            body = data[_FUSE_IN_HDR_SIZE:length]
+            try:
+                self._dispatch(opcode, unique, nodeid, pid, body)
+            except (OSError, KeyError, ValueError, struct.error, UnicodeError) as exc:
+                err_code = exc.errno if isinstance(exc, OSError) and exc.errno else errno.EIO
+                with suppress(OSError):
+                    self._reply(unique, err_code)
+
+    def _dispatch(
+        self, opcode: int, unique: int, nodeid: int, pid: int, body: bytes
+    ) -> None:
+        if opcode == _FUSE_INIT:
+            _major, minor, max_ra, _flags = struct.unpack_from("<IIII", body, 0)
+            payload = struct.pack(
+                "<IIIIHHIIHHII",
+                _FUSE_KERNEL_VERSION,
+                min(minor, _FUSE_KERNEL_MINOR_VERSION),
+                max_ra,
+                0,
+                12,
+                9,
+                131072,
+                1,
+                32,
+                0,
+                0,
+                0,
+            ) + (b"\x00" * 24)
+            self._reply(unique, 0, payload)
+            self.ready.set()
+            return
+        if opcode in (_FUSE_FORGET, _FUSE_BATCH_FORGET):
+            return
+        if opcode == _FUSE_DESTROY:
+            self._reply(unique, 0)
+            self.stop = True
+            return
+
+        self._record_caller_pid(pid)
+
+        if opcode == _FUSE_GETATTR:
+            _rel, path = self._path_for_node(nodeid)
+            st = path.lstat()
+            self._reply(
+                unique,
+                0,
+                struct.pack(_FUSE_ATTR_OUT_FMT, 0, 0, 0, *struct.unpack(_FUSE_ATTR_FMT, _pack_fuse_attr(st, nodeid))),
+            )
+            return
+
+        if opcode == _FUSE_LOOKUP:
+            name = body.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            parent_rel, parent_path = self._path_for_node(nodeid)
+            if name in ("", ".", "..") or "/" in name:
+                self._reply(unique, errno.ENOENT)
+                return
+            child_path = parent_path / name
+            st = child_path.lstat()
+            rel = f"{parent_rel}/{name}" if parent_rel else name
+            nid = self._get_node(rel)
+            self._reply(
+                unique,
+                0,
+                struct.pack(_FUSE_ENTRY_OUT_FMT, nid, 1, 0, 0, 0, 0, *struct.unpack(_FUSE_ATTR_FMT, _pack_fuse_attr(st, nid))),
+            )
+            return
+
+        if opcode == _FUSE_MKDIR:
+            mode, _umask = struct.unpack_from("<II", body, 0)
+            name = body[8:].split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            parent_rel, parent_path = self._path_for_node(nodeid)
+            child_path = parent_path / name
+            os.mkdir(child_path, (mode & 0o777) or 0o755)
+            st = child_path.lstat()
+            rel = f"{parent_rel}/{name}" if parent_rel else name
+            nid = self._get_node(rel)
+            self._reply(
+                unique,
+                0,
+                struct.pack(_FUSE_ENTRY_OUT_FMT, nid, 1, 0, 0, 0, 0, *struct.unpack(_FUSE_ATTR_FMT, _pack_fuse_attr(st, nid))),
+            )
+            return
+
+        if opcode in (_FUSE_SYMLINK, _FUSE_LINK):
+            raw_name = body if opcode == _FUSE_SYMLINK else body[8:]
+            link_name = raw_name.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            parent_rel, _parent_path = self._path_for_node(nodeid)
+            rel = f"{parent_rel}/{link_name}" if parent_rel else link_name
+            self._reply(unique, errno.EPERM)
+            self._trip_violation(
+                "zip_slip",
+                f"Blocked symlink/hardlink creation by {self.tool}: {rel}",
+                pid,
+                path=rel,
+            )
+            return
+
+        if opcode == _FUSE_MKNOD:
+            mode, _rdev, _umask, _pad = struct.unpack_from("<IIII", body, 0)
+            name = body[16:].split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            parent_rel, parent_path = self._path_for_node(nodeid)
+            rel = f"{parent_rel}/{name}" if parent_rel else name
+            if not stat.S_ISREG(mode):
+                self._reply(unique, errno.EPERM)
+                self._trip_violation(
+                    "zip_slip",
+                    f"Blocked non-regular mknod by {self.tool}: {rel}",
+                    pid,
+                    path=rel,
+                )
+                return
+            skipped = name in self.skip_names
+            with self.lock:
+                if (
+                    not skipped
+                    and rel not in self.file_sizes
+                    and len(self.file_sizes) >= self.max_files
+                    and self._is_external_caller(pid)
+                ):
+                    self._trip_violation(
+                        "file_count_limit",
+                        f"Aborted {self.tool}: extracted file count exceeded cap ({self.max_files})",
+                        pid,
+                        path=rel,
+                    )
+                    self._reply(unique, errno.ENOSPC)
+                    return
+                child_path = parent_path / name
+                fd = os.open(child_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, (mode & 0o777) or 0o644)
+                st = os.fstat(fd)
+                os.close(fd)
+                if not skipped:
+                    self.file_sizes.setdefault(rel, 0)
+                nid = self._get_node(rel)
+            self._reply(
+                unique,
+                0,
+                struct.pack(_FUSE_ENTRY_OUT_FMT, nid, 1, 0, 0, 0, 0, *struct.unpack(_FUSE_ATTR_FMT, _pack_fuse_attr(st, nid))),
+            )
+            return
+
+        if opcode == _FUSE_CREATE:
+            flags, mode, _umask, _of = struct.unpack_from("<IIII", body, 0)
+            name = body[16:].split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            parent_rel, parent_path = self._path_for_node(nodeid)
+            rel = f"{parent_rel}/{name}" if parent_rel else name
+            skipped = name in self.skip_names
+            with self.lock:
+                if (
+                    not skipped
+                    and rel not in self.file_sizes
+                    and len(self.file_sizes) >= self.max_files
+                    and self._is_external_caller(pid)
+                ):
+                    self._trip_violation(
+                        "file_count_limit",
+                        f"Aborted {self.tool}: extracted file count exceeded cap ({self.max_files})",
+                        pid,
+                        path=rel,
+                    )
+                    self._reply(unique, errno.ENOSPC)
+                    return
+                child_path = parent_path / name
+                open_flags = os.O_RDWR | os.O_CREAT
+                if flags & os.O_EXCL:
+                    open_flags |= os.O_EXCL
+                if flags & os.O_TRUNC:
+                    open_flags |= os.O_TRUNC
+                fd = os.open(child_path, open_flags, (mode & 0o777) or 0o644)
+                st = os.fstat(fd)
+                if not skipped:
+                    old = self.file_sizes.get(rel, 0)
+                    self.file_sizes[rel] = st.st_size
+                    self.stored_bytes += st.st_size - old
+                    self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
+                nid = self._get_node(rel)
+                fh = self.next_fh
+                self.next_fh += 1
+                self.fds[fh] = (fd, rel, skipped)
+            entry = struct.pack(
+                _FUSE_ENTRY_OUT_FMT,
+                nid,
+                1,
+                0,
+                0,
+                0,
+                0,
+                *struct.unpack(_FUSE_ATTR_FMT, _pack_fuse_attr(st, nid)),
+            )
+            self._reply(unique, 0, entry + struct.pack("<QII", fh, 0, 0))
+            return
+
+        if opcode == _FUSE_OPEN:
+            flags, _of = struct.unpack_from("<II", body, 0)
+            rel, path = self._path_for_node(nodeid)
+            skipped = path.name in self.skip_names
+            acc = os.O_RDWR if (flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND)) else os.O_RDONLY
+            fd = os.open(path, acc | (os.O_TRUNC if (flags & os.O_TRUNC) else 0))
+            if (flags & os.O_TRUNC) and not skipped:
+                with self.lock:
+                    old = self.file_sizes.get(rel, 0)
+                    self.file_sizes[rel] = 0
+                    self.stored_bytes -= old
+            fh = self.next_fh
+            self.next_fh += 1
+            self.fds[fh] = (fd, rel, skipped)
+            self._reply(unique, 0, struct.pack("<QII", fh, 0, 0))
+            return
+
+        if opcode == _FUSE_WRITE:
+            fh, offset, size, _wflags, _lo, _flags, _pad = struct.unpack_from("<QQIIQII", body, 0)
+            payload = body[40 : 40 + size]
+            fd, rel, skipped = self.fds[fh]
+            with self.lock:
+                if not skipped:
+                    old_sz = self.file_sizes.get(rel, os.fstat(fd).st_size)
+                    end_pos = offset + len(payload)
+                    delta = max(0, end_pos - old_sz)
+                    if self.stored_bytes + delta > self.max_bytes:
+                        self._trip_violation(
+                            "zip_bomb",
+                            f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
+                            pid,
+                            path=rel,
+                        )
+                        allowed = max(0, self.max_bytes - self.stored_bytes)
+                        cap_end = old_sz + allowed
+                        can_write = max(0, cap_end - offset)
+                        if can_write <= 0:
+                            self._reply(unique, errno.ENOSPC)
+                            return
+                        payload = payload[:can_write]
+                    written = os.pwrite(fd, payload, offset)
+                    new_sz = max(old_sz, offset + written)
+                    self.file_sizes[rel] = new_sz
+                    self.stored_bytes += new_sz - old_sz
+                    self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
+                else:
+                    written = os.pwrite(fd, payload, offset)
+            self._reply(unique, 0, struct.pack("<II", written, 0))
+            return
+
+        if opcode == _FUSE_READ:
+            fh, offset, size, _rf, _lo, _fl, _pad = struct.unpack_from("<QQIIQII", body, 0)
+            fd, _rel, _skipped = self.fds[fh]
+            self._reply(unique, 0, os.pread(fd, size, offset))
+            return
+
+        if opcode == _FUSE_SETATTR:
+            valid, _pad, _fh, new_size, _lo, _a, _m, _c, _an, _mn, _cn, mode = struct.unpack_from(
+                "<IIQQQQQQIIII", body, 0
+            )
+            rel, path = self._path_for_node(nodeid)
+            if valid & _FATTR_SIZE:
+                with self.lock:
+                    old_sz = self.file_sizes.get(rel, path.lstat().st_size)
+                    if (path.name not in self.skip_names) and (new_size > old_sz):
+                        delta = new_size - old_sz
+                        if self.stored_bytes + delta > self.max_bytes:
+                            self._trip_violation(
+                                "zip_bomb",
+                                f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
+                                pid,
+                                path=rel,
+                            )
+                            self._reply(unique, errno.ENOSPC)
+                            return
+                    os.truncate(path, new_size)
+                    if path.name not in self.skip_names:
+                        self.file_sizes[rel] = new_size
+                        self.stored_bytes += new_size - old_sz
+                        self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
+            if valid & _FATTR_MODE:
+                os.chmod(path, mode & 0o777)
+            st = path.lstat()
+            self._reply(
+                unique,
+                0,
+                struct.pack(_FUSE_ATTR_OUT_FMT, 0, 0, 0, *struct.unpack(_FUSE_ATTR_FMT, _pack_fuse_attr(st, nodeid))),
+            )
+            return
+
+        if opcode == _FUSE_FALLOCATE:
+            fh, offset, length, _mode, _pad = struct.unpack_from("<QQQII", body, 0)
+            fd, rel, skipped = self.fds[fh]
+            if not skipped:
+                with self.lock:
+                    old_sz = self.file_sizes.get(rel, os.fstat(fd).st_size)
+                    new_sz = max(old_sz, offset + length)
+                    delta = max(0, new_sz - old_sz)
+                    if self.stored_bytes + delta > self.max_bytes:
+                        self._trip_violation(
+                            "zip_bomb",
+                            f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
+                            pid,
+                            path=rel,
+                        )
+                        self._reply(unique, errno.ENOSPC)
+                        return
+            self._reply(unique, errno.EOPNOTSUPP)
+            return
+
+        if opcode in (_FUSE_FLUSH, _FUSE_FSYNC, _FUSE_FSYNCDIR, _FUSE_ACCESS):
+            self._reply(unique, 0)
+            return
+
+        if opcode in (_FUSE_GETXATTR, _FUSE_LISTXATTR, _FUSE_SETXATTR, _FUSE_REMOVEXATTR):
+            self._reply(unique, errno.ENODATA)
+            return
+
+        if opcode == _FUSE_RELEASE:
+            fh = struct.unpack_from("<Q", body, 0)[0]
+            info = self.fds.pop(fh, None)
+            if info is not None:
+                with suppress(OSError):
+                    os.close(info[0])
+            self._reply(unique, 0)
+            return
+
+        if opcode == _FUSE_OPENDIR:
+            rel, path = self._path_for_node(nodeid)
+            items = []
+            for entry in os.scandir(path):
+                erel = f"{rel}/{entry.name}" if rel else entry.name
+                nid = self._get_node(erel)
+                dtype = stat.S_IFMT(entry.stat(follow_symlinks=False).st_mode) >> 12
+                items.append((nid, entry.name, dtype))
+            fh = self.next_fh
+            self.next_fh += 1
+            self.dir_handles[fh] = items
+            self._reply(unique, 0, struct.pack("<QII", fh, 0, 0))
+            return
+
+        if opcode == _FUSE_READDIR:
+            fh, offset, size, _rf, _lo, _fl, _pad = struct.unpack_from("<QQIIQII", body, 0)
+            items = self.dir_handles.get(fh, [])
+            out = bytearray()
+            for idx in range(offset, len(items)):
+                nid, name, dtype = items[idx]
+                name_b = name.encode("utf-8", "surrogateescape")
+                rec_len = (24 + len(name_b) + 7) & ~7
+                if len(out) + rec_len > size:
+                    break
+                pad_len = rec_len - (24 + len(name_b))
+                out.extend(struct.pack("<QQII", nid, idx + 1, len(name_b), dtype))
+                out.extend(name_b)
+                out.extend(b"\x00" * pad_len)
+            self._reply(unique, 0, bytes(out))
+            return
+
+        if opcode == _FUSE_RELEASEDIR:
+            fh = struct.unpack_from("<Q", body, 0)[0]
+            self.dir_handles.pop(fh, None)
+            self._reply(unique, 0)
+            return
+
+        if opcode == _FUSE_UNLINK:
+            name = body.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            parent_rel, parent_path = self._path_for_node(nodeid)
+            rel = f"{parent_rel}/{name}" if parent_rel else name
+            with self.lock:
+                os.unlink(parent_path / name)
+                old = self.file_sizes.pop(rel, 0)
+                self.stored_bytes = max(0, self.stored_bytes - old)
+            self._reply(unique, 0)
+            return
+
+        if opcode == _FUSE_RMDIR:
+            name = body.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
+            _parent_rel, parent_path = self._path_for_node(nodeid)
+            os.rmdir(parent_path / name)
+            self._reply(unique, 0)
+            return
+
+        if opcode in (_FUSE_RENAME, _FUSE_RENAME2):
+            hdr_len = 8 if opcode == _FUSE_RENAME else 16
+            newdir = struct.unpack_from("<Q", body, 0)[0]
+            parts = body[hdr_len:].split(b"\x00")
+            old_name = parts[0].decode("utf-8", "surrogateescape")
+            new_name = parts[1].decode("utf-8", "surrogateescape")
+            old_parent_rel, old_parent_path = self._path_for_node(nodeid)
+            new_parent_rel, new_parent_path = self._path_for_node(newdir)
+            old_rel = f"{old_parent_rel}/{old_name}" if old_parent_rel else old_name
+            new_rel = f"{new_parent_rel}/{new_name}" if new_parent_rel else new_name
+            with self.lock:
+                os.replace(old_parent_path / old_name, new_parent_path / new_name)
+                if old_rel in self.file_sizes:
+                    sz = self.file_sizes.pop(old_rel)
+                    if new_name not in self.skip_names:
+                        self.file_sizes[new_rel] = sz
+                    else:
+                        self.stored_bytes = max(0, self.stored_bytes - sz)
+                old_nid = self.rel_to_node.pop(old_rel, None)
+                if old_nid is not None:
+                    self.rel_to_node[new_rel] = old_nid
+                    self.node_to_rel[old_nid] = new_rel
+            self._reply(unique, 0)
+            return
+
+        if opcode == _FUSE_STATFS:
+            bsize = 4096
+            blocks = max(1, (self.max_bytes + bsize - 1) // bsize)
+            free_b = max(0, (self.max_bytes - self.stored_bytes) // bsize)
+            free_f = max(0, self.max_files - len(self.file_sizes))
+            self._reply(
+                unique,
+                0,
+                struct.pack(
+                    "<QQQQQIIIIIIIIII",
+                    blocks,
+                    free_b,
+                    free_b,
+                    self.max_files,
+                    free_f,
+                    bsize,
+                    255,
+                    bsize,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ),
+            )
+            return
+
+        self._reply(unique, errno.ENOSYS)
 
 
 def _prune_watch_dir(
@@ -742,8 +1500,9 @@ def _prune_watch_dir(
     budget: ExtractionBudget,
     tool: str,
 ) -> tuple[int, bool]:
-    """Scan *watch_dir* live; kill/prune immediately if limits or symlinks are violated."""
+    """Scan *watch_dir* live; measure pre-prune bytes and kill/prune violations."""
     entries: list[tuple[Path, int, str]] = []
+    observed_before_prune = 0
     total_bytes = 0
     tripped = False
 
@@ -786,6 +1545,7 @@ def _prune_watch_dir(
                 tripped = True
                 continue
 
+            observed_before_prune += st.st_size
             if st.st_size > max_single_file_bytes:
                 budget.record_warning(
                     "zip_bomb",
@@ -799,8 +1559,6 @@ def _prune_watch_dir(
 
             total_bytes += st.st_size
             entries.append((cand, st.st_size, rel))
-
-    observed_before_prune = total_bytes
 
     if len(entries) > max_files:
         tripped = True
@@ -839,21 +1597,75 @@ def _run_tool_with_disk_guard(
     tool: str,
     timeout: float,
     skip_names: frozenset[str] = frozenset(),
-) -> tuple[RunResult | None, bool, bool]:
-    """Run ``run_tool`` while enforcing live byte and file-count caps on *watch_dir*."""
+) -> tuple[RunResult | None, bool, bool, bool]:
+    """Run ``run_tool`` while enforcing a hard storage cap and tracking the tool's process group."""
+    watch_dir.mkdir(parents=True, exist_ok=True)
+    tool_cwd = cwd / f".work-{tool}-{uuid.uuid4().hex[:8]}"
+    tool_cwd.mkdir(parents=True, exist_ok=True)
+    backing_dir = cwd / f".backing-{tool}-{uuid.uuid4().hex[:8]}"
+    backing_dir.mkdir(parents=True, exist_ok=True)
+    resolved_tool_cwd = tool_cwd.resolve()
+    resolved_watch_dir = watch_dir.resolve()
+    resolved_backing_dir = backing_dir.resolve()
+
     stop_event = threading.Event()
     guard_lock = threading.Lock()
     guard_state = {"tripped": False, "peak_bytes": 0}
+    tracked_pgids: set[int] = set()
+    pre_existing_pids = _list_direct_child_pids()
 
     remaining_bytes = budget.remaining_bytes
     remaining_files = budget.remaining_files
     max_single = budget.limits.max_single_file_bytes
 
+    def _refresh_and_kill(caller_pid: int = 0) -> None:
+        with guard_lock:
+            if caller_pid > 0:
+                info = _pgid_for_pid(caller_pid)
+                my_pgrp = -1
+                with suppress(OSError):
+                    my_pgrp = os.getpgid(0)
+                if info is not None and info[1] > 0 and info[1] != my_pgrp:
+                    tracked_pgids.add(info[1])
+            tracked_pgids.update(
+                _discover_tool_pgids(
+                    pre_existing_pids,
+                    tool_cwd=resolved_tool_cwd,
+                    watch_dir=resolved_watch_dir,
+                    backing_dir=resolved_backing_dir,
+                )
+            )
+            _kill_tracked_process_groups(tracked_pgids)
+
+    fuse_mount: _QuotaFuseMount | None = _QuotaFuseMount(
+        mountpoint=watch_dir,
+        backing=backing_dir,
+        max_bytes=remaining_bytes,
+        max_files=remaining_files,
+        skip_names=skip_names,
+        budget=budget,
+        tool=tool,
+        on_violation=_refresh_and_kill,
+    )
+    if not fuse_mount.start():
+        fuse_mount = None
+    scan_dir = backing_dir if fuse_mount is not None else watch_dir
+
     def _monitor() -> None:
         while not stop_event.is_set():
             with guard_lock:
+                if fuse_mount is not None:
+                    tracked_pgids.update(fuse_mount.observed_pgids)
+                tracked_pgids.update(
+                    _discover_tool_pgids(
+                        pre_existing_pids,
+                        tool_cwd=resolved_tool_cwd,
+                        watch_dir=resolved_watch_dir,
+                        backing_dir=resolved_backing_dir if fuse_mount is not None else None,
+                    )
+                )
                 observed, tripped = _prune_watch_dir(
-                    watch_dir,
+                    scan_dir,
                     max_total_bytes=remaining_bytes,
                     max_single_file_bytes=max_single,
                     max_files=remaining_files,
@@ -861,10 +1673,13 @@ def _run_tool_with_disk_guard(
                     budget=budget,
                     tool=tool,
                 )
+                if fuse_mount is not None:
+                    observed = max(observed, fuse_mount.peak_bytes)
+                    tripped = tripped or fuse_mount.tripped
                 guard_state["peak_bytes"] = max(guard_state["peak_bytes"], observed)
                 if tripped:
                     guard_state["tripped"] = True
-                    _kill_direct_child_sessions()
+                    _kill_tracked_process_groups(tracked_pgids)
             stop_event.wait(_WATCH_POLL_SECONDS)
 
     monitor_thread = threading.Thread(target=_monitor, daemon=True)
@@ -872,18 +1687,25 @@ def _run_tool_with_disk_guard(
 
     proc: RunResult | None = None
     available = True
+    launch_failed = False
     try:
-        proc = run_tool(argv, cwd=cwd, timeout=timeout)
+        proc = run_tool(argv, cwd=tool_cwd, timeout=timeout)
     except FileNotFoundError:
         available = False
     except OSError:
-        available = True
+        launch_failed = True
     finally:
         stop_event.set()
         monitor_thread.join(timeout=1.0)
+        fuse_peak = 0
+        fuse_tripped = False
+        if fuse_mount is not None:
+            fuse_peak = fuse_mount.peak_bytes
+            fuse_tripped = fuse_mount.tripped
+            fuse_mount.close()
         with guard_lock:
             final_observed, final_tripped = _prune_watch_dir(
-                watch_dir,
+                scan_dir,
                 max_total_bytes=remaining_bytes,
                 max_single_file_bytes=max_single,
                 max_files=remaining_files,
@@ -891,15 +1713,20 @@ def _run_tool_with_disk_guard(
                 budget=budget,
                 tool=tool,
             )
-            guard_state["peak_bytes"] = max(guard_state["peak_bytes"], final_observed)
-            if final_tripped:
+            final_peak = max(final_observed, fuse_peak)
+            guard_state["peak_bytes"] = max(guard_state["peak_bytes"], final_peak)
+            if final_tripped or fuse_tripped:
                 guard_state["tripped"] = True
+        if fuse_mount is not None and not watch_dir.is_mount():
+            with suppress(OSError):
+                watch_dir.rmdir()
+                backing_dir.rename(watch_dir)
 
     budget.peak_temp_bytes = max(
         budget.peak_temp_bytes,
         budget.total_bytes + int(guard_state["peak_bytes"]),
     )
-    return proc, available, bool(guard_state["tripped"])
+    return proc, available, bool(guard_state["tripped"]), launch_failed
 
 
 def _collect_tool_directory(
@@ -1187,14 +2014,14 @@ def _run_optional_tool(
     *,
     cwd: Path,
     timeout: float,
-) -> tuple[RunResult | None, bool]:
-    """Run a CLI tool via ``run_tool``, returning ``(result, available)``."""
+) -> tuple[RunResult | None, bool, bool]:
+    """Run a CLI tool via ``run_tool``, returning ``(result, available, launch_failed)``."""
     try:
-        return run_tool(argv, cwd=cwd, timeout=timeout), True
+        return run_tool(argv, cwd=cwd, timeout=timeout), True, False
     except FileNotFoundError:
-        return None, False
+        return None, False, False
     except OSError:
-        return None, True
+        return None, True, True
 
 
 @register_analyzer
@@ -1265,11 +2092,13 @@ class CarvingAnalyzer(BaseAnalyzer):
             unpack_root.mkdir(parents=True, exist_ok=True)
 
             # 1. Binwalk signature scan (and bounded carving when non-cover signatures appear)
-            scan_proc, binwalk_available = _run_optional_tool(
+            scan_proc, binwalk_available, binwalk_launch_failed = _run_optional_tool(
                 ["binwalk", input_path],
                 cwd=tmp_root,
                 timeout=step_timeout,
             )
+            if binwalk_launch_failed:
+                binwalk_failed = True
             if scan_proc is not None:
                 if scan_proc.timed_out:
                     binwalk_timed_out = True
@@ -1289,7 +2118,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                     ]
 
                 if not binwalk_timed_out and not binwalk_failed and (non_cover_signatures or ctx.deep):
-                    extract_proc, _, extract_tripped = _run_tool_with_disk_guard(
+                    extract_proc, _, extract_tripped, extract_launch_failed = _run_tool_with_disk_guard(
                         [
                             "binwalk",
                             "-e",
@@ -1306,6 +2135,8 @@ class CarvingAnalyzer(BaseAnalyzer):
                         tool="binwalk",
                         timeout=step_timeout,
                     )
+                    if extract_launch_failed and not extract_tripped:
+                        binwalk_failed = True
                     if extract_proc is not None:
                         if extract_proc.timed_out:
                             binwalk_timed_out = True
@@ -1332,7 +2163,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                 )
 
             # 2. Foremost carving & audit.txt parsing (guarded live during extraction)
-            foremost_proc, foremost_available, foremost_tripped = _run_tool_with_disk_guard(
+            foremost_proc, foremost_available, foremost_tripped, foremost_launch_failed = _run_tool_with_disk_guard(
                 ["foremost", "-i", input_path, "-o", str(foremost_dir), "-q"],
                 cwd=tmp_root,
                 watch_dir=foremost_dir,
@@ -1341,6 +2172,8 @@ class CarvingAnalyzer(BaseAnalyzer):
                 timeout=step_timeout,
                 skip_names=frozenset({"audit.txt"}),
             )
+            if foremost_launch_failed and not foremost_tripped:
+                foremost_failed = True
             if foremost_proc is not None:
                 if foremost_proc.timed_out:
                     foremost_timed_out = True

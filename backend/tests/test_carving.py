@@ -10,8 +10,10 @@ import os
 import shutil
 import stat
 import struct
+import subprocess
 import sys
 import tarfile
+import threading
 import time
 import zipfile
 import zlib
@@ -633,6 +635,52 @@ def test_both_tools_nonzero_exit_returns_error_and_timeout_plus_missing_returns_
     assert res_one_err.status == "error"
 
 
+def test_both_tools_permission_error_returns_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+
+    def both_perm_err(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", both_perm_err)
+    res = CarvingAnalyzer().run(ctx)
+    assert res.status == "error"
+    assert res.meta["binwalk_failed"] is True
+    assert res.meta["foremost_failed"] is True
+
+    # Also verify deep=True when binwalk scan succeeds cleanly but extraction & foremost raise PermissionError
+    deep_ctx = _make_ctx(tmp_path, content=_minimal_png_bytes(), deep=True)
+
+    def extract_perm_err(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "", "", False, False)
+        raise PermissionError("permission denied")
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", extract_perm_err)
+    deep_res = CarvingAnalyzer().run(deep_ctx)
+    assert deep_res.status == "error"
+    assert deep_res.meta["binwalk_failed"] is True
+    assert deep_res.meta["foremost_failed"] is True
+
+    # One PermissionError + other FileNotFoundError -> error; one PermissionError + other timeout -> timeout
+    def perm_plus_missing(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            raise PermissionError("permission denied")
+        raise FileNotFoundError("not installed")
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", perm_plus_missing)
+    assert CarvingAnalyzer().run(ctx).status == "error"
+
+    def perm_plus_timeout(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            raise PermissionError("permission denied")
+        return RunResult(None, "", "", False, True)
+
+    monkeypatch.setattr("app.analyzers.carving.run_tool", perm_plus_timeout)
+    assert CarvingAnalyzer().run(ctx).status == "timeout"
+
+
 def test_collect_checks_count_and_size_before_hashing_oversized_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -686,23 +734,54 @@ def test_enforces_byte_and_file_count_limits_during_tool_extraction_and_bounds_p
 
     ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
     real_run_tool = run_tool
-    total_attempted_bytes = 20 * 256 * 1024  # 5 MiB would be written if unguarded
+    independent_peak_bytes = 0
+
+    def _dir_bytes(root: Path) -> int:
+        total = 0
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
+            for fname in filenames:
+                try:
+                    total += (Path(dirpath) / fname).lstat().st_size
+                except OSError:
+                    pass
+        return total
 
     def runaway_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        nonlocal independent_peak_bytes
         if argv[0] == "binwalk" and "-e" not in argv:
             return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
         if argv[0] == "binwalk" and "-e" in argv:
             out_dir = Path(argv[argv.index("--directory") + 1])
             out_dir.mkdir(parents=True, exist_ok=True)
             writer_script = (
-                "import pathlib, time\n"
+                "import pathlib\n"
                 f"out = pathlib.Path({str(out_dir)!r})\n"
                 "chunk = b'X' * (256 * 1024)\n"
                 "for i in range(20):\n"
-                "    (out / f'blob_{i:02d}.bin').write_bytes(chunk)\n"
-                "    time.sleep(0.03)\n"
+                "    try:\n"
+                "        (out / f'blob_{i:02d}.bin').write_bytes(chunk)\n"
+                "    except OSError:\n"
+                "        pass\n"
             )
-            return real_run_tool([sys.executable, "-c", writer_script], cwd=cwd, timeout=timeout)
+            obs_stop = threading.Event()
+
+            def _independent_observer() -> None:
+                nonlocal independent_peak_bytes
+                while not obs_stop.is_set():
+                    independent_peak_bytes = max(independent_peak_bytes, _dir_bytes(out_dir))
+                    obs_stop.wait(0.0005)
+
+            obs_thread = threading.Thread(target=_independent_observer, daemon=True)
+            obs_thread.start()
+            try:
+                res_proc = real_run_tool(
+                    [sys.executable, "-c", writer_script], cwd=cwd, timeout=timeout
+                )
+            finally:
+                obs_stop.set()
+                obs_thread.join(timeout=1.0)
+                independent_peak_bytes = max(independent_peak_bytes, _dir_bytes(out_dir))
+            return res_proc
         return RunResult(0, "", "", False, False)
 
     monkeypatch.setattr(carving_mod, "run_tool", runaway_run_tool)
@@ -721,9 +800,98 @@ def test_enforces_byte_and_file_count_limits_during_tool_extraction_and_bounds_p
 
     assert res.status == "found"
     assert "zip_bomb" in res.meta["limits_hit"]
-    assert res.meta["peak_temp_bytes"] < total_attempted_bytes // 2
+    assert independent_peak_bytes > 0
+    assert independent_peak_bytes <= max_total
+    assert res.meta["peak_temp_bytes"] <= max_total
     assert res.meta["total_extracted_bytes"] <= max_total
     assert elapsed < 5.0
+
+
+def test_peak_temp_usage_counts_oversized_rejected_file_before_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+
+    def oversized_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        if argv[0] == "binwalk" and "-e" in argv:
+            out_dir = Path(argv[argv.index("--directory") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "oversized.bin").write_bytes(b"Z" * 1024)
+            return RunResult(0, "", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", oversized_run_tool)
+
+    analyzer = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=64 * 1024,
+            max_single_file_bytes=256,
+            max_files=10,
+        )
+    )
+    res = analyzer.run(ctx)
+
+    assert res.status == "found"
+    assert "zip_bomb" in res.meta["limits_hit"]
+    assert res.meta["peak_temp_bytes"] >= 1024
+    assert res.meta["extracted_file_count"] == 0
+
+
+def test_monitor_kills_only_offending_tool_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+    real_run_tool = run_tool
+    unrelated_cwd = tmp_path / "unrelated-cwd"
+    unrelated_cwd.mkdir()
+
+    def runaway_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        if argv[0] == "binwalk" and "-e" in argv:
+            out_dir = Path(argv[argv.index("--directory") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            writer_script = (
+                "import pathlib, time\n"
+                f"out = pathlib.Path({str(out_dir)!r})\n"
+                "chunk = b'Y' * (256 * 1024)\n"
+                "for i in range(20):\n"
+                "    (out / f'blob_{i:02d}.bin').write_bytes(chunk)\n"
+                "    time.sleep(0.05)\n"
+            )
+            return real_run_tool(
+                [sys.executable, "-c", writer_script], cwd=cwd, timeout=timeout
+            )
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", runaway_run_tool)
+
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        cwd=str(unrelated_cwd),
+        start_new_session=True,
+    )
+    try:
+        analyzer = CarvingAnalyzer(
+            limits=ExtractionLimits(
+                max_total_bytes=512 * 1024,
+                max_single_file_bytes=256 * 1024,
+                max_files=10,
+            )
+        )
+        res = analyzer.run(ctx)
+        assert res.status == "found"
+        assert "zip_bomb" in res.meta["limits_hit"]
+        assert unrelated.poll() is None
+    finally:
+        unrelated.terminate()
+        unrelated.wait(timeout=5)
 
 
 def test_enforces_file_count_limit_during_tool_extraction(

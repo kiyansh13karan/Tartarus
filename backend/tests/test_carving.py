@@ -159,8 +159,10 @@ def test_clean_image_ignores_self_match_and_returns_nothing(
             )
         if argv[0] == "foremost":
             out_dir = Path(argv[argv.index("-o") + 1])
-            (out_dir / "png").mkdir(parents=True, exist_ok=True)
-            (out_dir / "png" / "00000000.png").write_bytes(png_bytes)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            if "-w" not in argv:
+                (out_dir / "png").mkdir(parents=True, exist_ok=True)
+                (out_dir / "png" / "00000000.png").write_bytes(png_bytes)
             (out_dir / "audit.txt").write_text(
                 "0:\t00000000.png\t100 B\t0\t(2 x 2)\n",
                 encoding="utf-8",
@@ -1245,3 +1247,92 @@ def test_fuse_unavailable_extracts_all_repo_zip_samples(
         expected_flag in (res_dir / rel).read_text(encoding="utf-8", errors="replace")
         for rel in result.files
     )
+
+
+def test_fuse_unavailable_caps_oversized_audit_and_counts_toward_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
+
+    # 1. Oversized audit.txt (> max_audit_bytes) must never be read via Path.read_text(),
+    #    must cap memory read at max_audit_bytes, and must report truncation explicitly.
+    orig_read_text = Path.read_text
+
+    def guarded_read_text(self: Path, *args, **kwargs) -> str:
+        if self.name == "audit.txt":
+            raise AssertionError("audit.txt must not be loaded unboundedly with read_text()")
+        return orig_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", guarded_read_text)
+
+    audit_lines = "".join(
+        f"{idx}:\t{idx:08d}.zip\t128 B\t{1000 + idx * 64}\t\n" for idx in range(10_000)
+    )
+    assert len(audit_lines.encode("utf-8")) > 256 * 1024
+
+    def oversized_audit_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            return RunResult(0, "", "", False, False)
+        if argv[0] == "foremost":
+            out_dir = Path(argv[argv.index("-o") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "audit.txt").write_text(audit_lines, encoding="utf-8")
+            return RunResult(0, "", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", oversized_audit_tool)
+
+    oversized_dir = tmp_path / "oversized_audit"
+    oversized_dir.mkdir()
+    ctx = _make_ctx(oversized_dir, content=_minimal_png_bytes())
+    res = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=64 * 1024,
+            max_single_file_bytes=64 * 1024,
+            max_audit_bytes=512,
+        )
+    ).run(ctx)
+
+    assert res.meta["hard_quota_backend"] == "unavailable"
+    assert res.meta["audit_truncated"] is True
+    assert res.meta["audit_max_bytes"] == 512
+    assert res.meta["audit_bytes_read"] == 512
+    assert res.meta["audit_bytes"] == len(audit_lines.encode("utf-8"))
+    assert "audit_truncated" in res.meta["limits_hit"]
+    assert "TRUNCATED" in res.output
+    assert res.meta["peak_temp_bytes"] >= len(audit_lines.encode("utf-8"))
+    assert len(res.meta["foremost_audit"]) >= 1
+
+    # 2. Verify audit.txt size counts toward the storage budget left for extraction:
+    #    With 4096 B max_total_bytes and a 3072 B audit.txt, only 1024 B remains, so a
+    #    2048 B archived payload is blocked by the remaining storage budget.
+    payload_zip = _build_zip_bytes([("payload.bin", b"B" * 2048, zipfile.ZIP_STORED)])
+    budget_dir = tmp_path / "audit_budget"
+    budget_dir.mkdir()
+    ctx_budget = _make_ctx(budget_dir, content=_minimal_png_bytes() + payload_zip)
+
+    def audit_plus_zip_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        if argv[0] == "foremost":
+            out_dir = Path(argv[argv.index("-o") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "audit.txt").write_text("# " + ("x" * 3070), encoding="utf-8")
+            return RunResult(0, "", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", audit_plus_zip_tool)
+    res_budget = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=4096,
+            max_single_file_bytes=4096,
+            max_audit_bytes=4096,
+        )
+    ).run(ctx_budget)
+
+    assert res_budget.meta["audit_bytes"] == 3072
+    assert res_budget.meta["audit_truncated"] is False
+    assert "zip_bomb" in res_budget.meta["limits_hit"]
+    assert res_budget.meta["total_extracted_bytes"] == 0

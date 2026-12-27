@@ -39,6 +39,7 @@ DEFAULT_MAX_EXTRACTED_FILES = 100
 DEFAULT_MAX_RECURSION_DEPTH = 3
 DEFAULT_MAX_COMPRESSION_RATIO = 100
 DEFAULT_RATIO_CHECK_MIN_BYTES = 1024 * 1024  # 1 MiB threshold before ratio check
+DEFAULT_MAX_AUDIT_BYTES = 1024 * 1024  # 1 MiB read cap for Foremost audit.txt
 _STREAM_CHUNK_BYTES = 64 * 1024
 _WATCH_POLL_SECONDS = 0.001
 _FUSE_KERNEL_VERSION = 7
@@ -171,6 +172,7 @@ class ExtractionLimits:
     max_recursion_depth: int = DEFAULT_MAX_RECURSION_DEPTH
     max_compression_ratio: int = DEFAULT_MAX_COMPRESSION_RATIO
     ratio_check_min_bytes: int = DEFAULT_RATIO_CHECK_MIN_BYTES
+    max_audit_bytes: int = DEFAULT_MAX_AUDIT_BYTES
 
 
 @dataclass
@@ -1129,6 +1131,7 @@ class _QuotaFuseMount:
         self.dir_handles: dict[int, list[tuple[int, str, int]]] = {}
         self.next_fh = 1
         self.file_sizes: dict[str, int] = {}
+        self.skipped_files: set[str] = set()
         self.stored_bytes = 0
         self.peak_bytes = 0
         self.tripped = False
@@ -1375,10 +1378,11 @@ class _QuotaFuseMount:
                 return
             skipped = name in self.skip_names
             with self.lock:
+                non_skipped_count = len(self.file_sizes) - len(self.skipped_files)
                 if (
                     not skipped
                     and rel not in self.file_sizes
-                    and len(self.file_sizes) >= self.max_files
+                    and non_skipped_count >= self.max_files
                     and self._is_external_caller(pid)
                 ):
                     self._trip_violation(
@@ -1393,8 +1397,9 @@ class _QuotaFuseMount:
                 fd = os.open(child_path, os.O_RDWR | os.O_CREAT | os.O_EXCL, (mode & 0o777) or 0o644)
                 st = os.fstat(fd)
                 os.close(fd)
-                if not skipped:
-                    self.file_sizes.setdefault(rel, 0)
+                self.file_sizes.setdefault(rel, 0)
+                if skipped:
+                    self.skipped_files.add(rel)
                 nid = self._get_node(rel)
             self._reply(
                 unique,
@@ -1410,10 +1415,11 @@ class _QuotaFuseMount:
             rel = f"{parent_rel}/{name}" if parent_rel else name
             skipped = name in self.skip_names
             with self.lock:
+                non_skipped_count = len(self.file_sizes) - len(self.skipped_files)
                 if (
                     not skipped
                     and rel not in self.file_sizes
-                    and len(self.file_sizes) >= self.max_files
+                    and non_skipped_count >= self.max_files
                     and self._is_external_caller(pid)
                 ):
                     self._trip_violation(
@@ -1432,11 +1438,12 @@ class _QuotaFuseMount:
                     open_flags |= os.O_TRUNC
                 fd = os.open(child_path, open_flags, (mode & 0o777) or 0o644)
                 st = os.fstat(fd)
-                if not skipped:
-                    old = self.file_sizes.get(rel, 0)
-                    self.file_sizes[rel] = st.st_size
-                    self.stored_bytes += st.st_size - old
-                    self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
+                old = self.file_sizes.get(rel, 0)
+                self.file_sizes[rel] = st.st_size
+                if skipped:
+                    self.skipped_files.add(rel)
+                self.stored_bytes += st.st_size - old
+                self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
                 nid = self._get_node(rel)
                 fh = self.next_fh
                 self.next_fh += 1
@@ -1460,11 +1467,13 @@ class _QuotaFuseMount:
             skipped = path.name in self.skip_names
             acc = os.O_RDWR if (flags & (os.O_WRONLY | os.O_RDWR | os.O_TRUNC | os.O_APPEND)) else os.O_RDONLY
             fd = os.open(path, acc | (os.O_TRUNC if (flags & os.O_TRUNC) else 0))
-            if (flags & os.O_TRUNC) and not skipped:
+            if flags & os.O_TRUNC:
                 with self.lock:
                     old = self.file_sizes.get(rel, 0)
                     self.file_sizes[rel] = 0
-                    self.stored_bytes -= old
+                    if skipped:
+                        self.skipped_files.add(rel)
+                    self.stored_bytes = max(0, self.stored_bytes - old)
             fh = self.next_fh
             self.next_fh += 1
             self.fds[fh] = (fd, rel, skipped)
@@ -1474,33 +1483,30 @@ class _QuotaFuseMount:
         if opcode == _FUSE_WRITE:
             fh, offset, size, _wflags, _lo, _flags, _pad = struct.unpack_from("<QQIIQII", body, 0)
             payload = body[40 : 40 + size]
-            fd, rel, skipped = self.fds[fh]
+            fd, rel, _skipped = self.fds[fh]
             with self.lock:
-                if not skipped:
-                    old_sz = self.file_sizes.get(rel, os.fstat(fd).st_size)
-                    end_pos = offset + len(payload)
-                    delta = max(0, end_pos - old_sz)
-                    if self.stored_bytes + delta > self.max_bytes:
-                        self._trip_violation(
-                            "zip_bomb",
-                            f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
-                            pid,
-                            path=rel,
-                        )
-                        allowed = max(0, self.max_bytes - self.stored_bytes)
-                        cap_end = old_sz + allowed
-                        can_write = max(0, cap_end - offset)
-                        if can_write <= 0:
-                            self._reply(unique, errno.ENOSPC)
-                            return
-                        payload = payload[:can_write]
-                    written = os.pwrite(fd, payload, offset)
-                    new_sz = max(old_sz, offset + written)
-                    self.file_sizes[rel] = new_sz
-                    self.stored_bytes += new_sz - old_sz
-                    self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
-                else:
-                    written = os.pwrite(fd, payload, offset)
+                old_sz = self.file_sizes.get(rel, os.fstat(fd).st_size)
+                end_pos = offset + len(payload)
+                delta = max(0, end_pos - old_sz)
+                if self.stored_bytes + delta > self.max_bytes:
+                    self._trip_violation(
+                        "zip_bomb",
+                        f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
+                        pid,
+                        path=rel,
+                    )
+                    allowed = max(0, self.max_bytes - self.stored_bytes)
+                    cap_end = old_sz + allowed
+                    can_write = max(0, cap_end - offset)
+                    if can_write <= 0:
+                        self._reply(unique, errno.ENOSPC)
+                        return
+                    payload = payload[:can_write]
+                written = os.pwrite(fd, payload, offset)
+                new_sz = max(old_sz, offset + written)
+                self.file_sizes[rel] = new_sz
+                self.stored_bytes += new_sz - old_sz
+                self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
             self._reply(unique, 0, struct.pack("<II", written, 0))
             return
 
@@ -1518,7 +1524,7 @@ class _QuotaFuseMount:
             if valid & _FATTR_SIZE:
                 with self.lock:
                     old_sz = self.file_sizes.get(rel, path.lstat().st_size)
-                    if (path.name not in self.skip_names) and (new_size > old_sz):
+                    if new_size > old_sz:
                         delta = new_size - old_sz
                         if self.stored_bytes + delta > self.max_bytes:
                             self._trip_violation(
@@ -1530,10 +1536,9 @@ class _QuotaFuseMount:
                             self._reply(unique, errno.ENOSPC)
                             return
                     os.truncate(path, new_size)
-                    if path.name not in self.skip_names:
-                        self.file_sizes[rel] = new_size
-                        self.stored_bytes += new_size - old_sz
-                        self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
+                    self.file_sizes[rel] = new_size
+                    self.stored_bytes += new_size - old_sz
+                    self.peak_bytes = max(self.peak_bytes, self.stored_bytes)
             if valid & _FATTR_MODE:
                 os.chmod(path, mode & 0o777)
             st = path.lstat()
@@ -1546,21 +1551,20 @@ class _QuotaFuseMount:
 
         if opcode == _FUSE_FALLOCATE:
             fh, offset, length, _mode, _pad = struct.unpack_from("<QQQII", body, 0)
-            fd, rel, skipped = self.fds[fh]
-            if not skipped:
-                with self.lock:
-                    old_sz = self.file_sizes.get(rel, os.fstat(fd).st_size)
-                    new_sz = max(old_sz, offset + length)
-                    delta = max(0, new_sz - old_sz)
-                    if self.stored_bytes + delta > self.max_bytes:
-                        self._trip_violation(
-                            "zip_bomb",
-                            f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
-                            pid,
-                            path=rel,
-                        )
-                        self._reply(unique, errno.ENOSPC)
-                        return
+            fd, rel, _skipped = self.fds[fh]
+            with self.lock:
+                old_sz = self.file_sizes.get(rel, os.fstat(fd).st_size)
+                new_sz = max(old_sz, offset + length)
+                delta = max(0, new_sz - old_sz)
+                if self.stored_bytes + delta > self.max_bytes:
+                    self._trip_violation(
+                        "zip_bomb",
+                        f"Aborted {self.tool}: total extracted bytes exceeded cap ({self.max_bytes} B)",
+                        pid,
+                        path=rel,
+                    )
+                    self._reply(unique, errno.ENOSPC)
+                    return
             self._reply(unique, errno.EOPNOTSUPP)
             return
 
@@ -1625,6 +1629,7 @@ class _QuotaFuseMount:
             with self.lock:
                 os.unlink(parent_path / name)
                 old = self.file_sizes.pop(rel, 0)
+                self.skipped_files.discard(rel)
                 self.stored_bytes = max(0, self.stored_bytes - old)
             self._reply(unique, 0)
             return
@@ -1650,10 +1655,10 @@ class _QuotaFuseMount:
                 os.replace(old_parent_path / old_name, new_parent_path / new_name)
                 if old_rel in self.file_sizes:
                     sz = self.file_sizes.pop(old_rel)
-                    if new_name not in self.skip_names:
-                        self.file_sizes[new_rel] = sz
-                    else:
-                        self.stored_bytes = max(0, self.stored_bytes - sz)
+                    self.skipped_files.discard(old_rel)
+                    self.file_sizes[new_rel] = sz
+                    if new_name in self.skip_names:
+                        self.skipped_files.add(new_rel)
                 old_nid = self.rel_to_node.pop(old_rel, None)
                 if old_nid is not None:
                     self.rel_to_node[new_rel] = old_nid
@@ -1665,7 +1670,8 @@ class _QuotaFuseMount:
             bsize = 4096
             blocks = max(1, (self.max_bytes + bsize - 1) // bsize)
             free_b = max(0, (self.max_bytes - self.stored_bytes) // bsize)
-            free_f = max(0, self.max_files - len(self.file_sizes))
+            non_skipped_count = len(self.file_sizes) - len(self.skipped_files)
+            free_f = max(0, self.max_files - non_skipped_count)
             self._reply(
                 unique,
                 0,
@@ -1729,8 +1735,6 @@ def _prune_watch_dir(
         dirnames[:] = safe_dirs
 
         for fname in sorted(filenames):
-            if fname in skip_names:
-                continue
             cand = current_dir / fname
             try:
                 st = cand.lstat()
@@ -1749,6 +1753,8 @@ def _prune_watch_dir(
                 continue
 
             observed_before_prune += st.st_size
+            if fname in skip_names:
+                continue
             if st.st_size > max_single_file_bytes:
                 budget.record_warning(
                     "zip_bomb",
@@ -2160,6 +2166,10 @@ def _format_output(
     budget: ExtractionBudget,
     hard_quota_backend: str,
     extraction_diagnostic: str | None,
+    audit_bytes: int = 0,
+    audit_bytes_read: int = 0,
+    audit_max_bytes: int = DEFAULT_MAX_AUDIT_BYTES,
+    audit_truncated: bool = False,
 ) -> str:
     """Format the binwalk signature table, foremost audit summary, and carved files."""
     lines: list[str] = [f"File: {filename}"]
@@ -2205,6 +2215,10 @@ def _format_output(
             )
     else:
         lines.append("  No carved files reported in audit.txt.")
+    if audit_truncated:
+        lines.append(
+            f"  [TRUNCATED: read {audit_bytes_read} B of {audit_bytes} B (cap {audit_max_bytes} B)]"
+        )
 
     lines.append("")
     lines.append("Extracted / Carved Files:")
@@ -2224,6 +2238,70 @@ def _format_output(
             lines.append(f"  - {warning}")
 
     return "\n".join(lines) + "\n"
+
+
+def _read_foremost_audit_bounded(
+    audit_path: Path,
+    *,
+    budget: ExtractionBudget,
+    unlink_if_oversized: bool = True,
+) -> tuple[list[ForemostEntry], int, int, int, bool]:
+    """Read Foremost ``audit.txt`` up to a strict byte cap, counting size in *budget*.
+
+    Returns ``(entries, audit_size, bytes_read, effective_cap, truncated)``.
+    """
+    read_cap = max(
+        0,
+        min(
+            budget.limits.max_audit_bytes,
+            budget.limits.max_single_file_bytes,
+            budget.remaining_bytes,
+        ),
+    )
+    try:
+        st = audit_path.lstat()
+    except OSError:
+        return [], 0, 0, read_cap, False
+
+    if stat.S_ISLNK(st.st_mode) or not S_ISREG(st.st_mode):
+        budget.record_warning(
+            "zip_slip",
+            "Rejected non-regular/symlink Foremost audit.txt",
+            path="audit.txt",
+        )
+        return [], 0, 0, read_cap, False
+
+    audit_size = st.st_size
+    budget.peak_temp_bytes = max(budget.peak_temp_bytes, budget.total_bytes + audit_size)
+
+    try:
+        with audit_path.open("rb") as fh:
+            raw = fh.read(read_cap + 1)
+    except OSError:
+        return [], audit_size, 0, read_cap, False
+
+    truncated = len(raw) > read_cap or audit_size > read_cap
+    if truncated:
+        raw = raw[:read_cap]
+        text = raw.decode("utf-8", errors="replace")
+        if "\n" in text:
+            text = text.rsplit("\n", 1)[0]
+        budget.record_warning(
+            "audit_truncated",
+            f"Foremost audit.txt truncated to {len(raw)} B of {audit_size} B (cap {read_cap} B)",
+            path="audit.txt",
+        )
+        if unlink_if_oversized:
+            with suppress(OSError):
+                audit_path.unlink()
+    else:
+        text = raw.decode("utf-8", errors="replace")
+
+    charged = min(audit_size, budget.remaining_bytes)
+    budget.total_bytes += charged
+    budget.peak_temp_bytes = max(budget.peak_temp_bytes, budget.total_bytes)
+
+    return parse_foremost_audit(text), audit_size, len(raw), read_cap, truncated
 
 
 def _run_optional_tool(
@@ -2296,6 +2374,10 @@ class CarvingAnalyzer(BaseAnalyzer):
         foremost_available = True
         foremost_timed_out = False
         foremost_failed = False
+        audit_bytes = 0
+        audit_bytes_read = 0
+        audit_max_bytes = min(self.limits.max_audit_bytes, self.limits.max_single_file_bytes, self.limits.max_total_bytes)
+        audit_truncated = False
 
         staged_artifacts: list[StagedArtifact] = []
         step_timeout = max(5.0, self.timeout / 3.0)
@@ -2429,12 +2511,29 @@ class CarvingAnalyzer(BaseAnalyzer):
                     foremost_failed = True
 
                 audit_path = foremost_dir / "audit.txt"
-                if audit_path.is_file() and not audit_path.is_symlink():
-                    try:
-                        audit_text = audit_path.read_text(encoding="utf-8", errors="replace")
-                        foremost_entries = parse_foremost_audit(audit_text)
-                    except OSError:
-                        foremost_entries = []
+                if audit_path.exists() or audit_path.is_symlink():
+                    (
+                        foremost_entries,
+                        audit_bytes,
+                        audit_bytes_read,
+                        audit_max_bytes,
+                        audit_truncated,
+                    ) = _read_foremost_audit_bounded(
+                        audit_path,
+                        budget=budget,
+                        unlink_if_oversized=True,
+                    )
+
+                if not foremost_hard_quota:
+                    _prune_watch_dir(
+                        foremost_dir,
+                        max_total_bytes=0,
+                        max_single_file_bytes=0,
+                        max_files=0,
+                        skip_names=frozenset({"audit.txt"}),
+                        budget=budget,
+                        tool="foremost",
+                    )
 
                 if foremost_hard_quota:
                     audit_by_name = {entry.name: entry for entry in foremost_entries}
@@ -2501,6 +2600,10 @@ class CarvingAnalyzer(BaseAnalyzer):
             budget=budget,
             hard_quota_backend=hard_quota_backend,
             extraction_diagnostic=extraction_diagnostic,
+            audit_bytes=audit_bytes,
+            audit_bytes_read=audit_bytes_read,
+            audit_max_bytes=audit_max_bytes,
+            audit_truncated=audit_truncated,
         )
 
         meta: dict[str, Any] = {
@@ -2508,6 +2611,10 @@ class CarvingAnalyzer(BaseAnalyzer):
             "hard_quota_backend": hard_quota_backend,
             "external_extraction_enabled": external_extraction_enabled,
             "extraction_diagnostic": extraction_diagnostic,
+            "audit_bytes": audit_bytes,
+            "audit_bytes_read": audit_bytes_read,
+            "audit_max_bytes": audit_max_bytes,
+            "audit_truncated": audit_truncated,
             "binwalk_available": binwalk_available,
             "binwalk_timed_out": binwalk_timed_out,
             "binwalk_failed": binwalk_failed,

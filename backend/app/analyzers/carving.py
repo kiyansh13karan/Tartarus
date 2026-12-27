@@ -885,14 +885,15 @@ def _extract_embedded_archives_bounded(
                 candidates.append((sig.offset, kind, True))
 
         scan_start = png_iend_end if (input_mime == "image/png" and png_iend_end is not None) else 0
-        magic_table: tuple[tuple[bytes, str], ...] = (
-            (b"PK\x03\x04", "zip"),
-            (b"\xfd7zXZ\x00", "xz"),
-            (b"\x1f\x8b\x08", "gzip"),
+        magic_table: tuple[tuple[bytes, int, str], ...] = (
+            (b"PK\x03\x04", 0, "zip"),
+            (b"\xfd7zXZ\x00", 0, "xz"),
+            (b"\x1f\x8b\x08", 0, "gzip"),
+            (b"ustar", 257, "tar"),
         )
         raw_fh.seek(scan_start)
         pos = scan_start
-        overlap = 8
+        overlap = 264
         tail = b""
         while True:
             block = raw_fh.read(_STREAM_CHUNK_BYTES)
@@ -900,10 +901,10 @@ def _extract_embedded_archives_bounded(
                 break
             window = tail + block
             base_offset = pos - len(tail)
-            for magic, kind in magic_table:
+            for magic, magic_shift, kind in magic_table:
                 idx = window.find(magic)
                 while idx != -1:
-                    abs_offset = base_offset + idx
+                    abs_offset = base_offset + idx - magic_shift
                     if (
                         abs_offset >= scan_start
                         and abs_offset not in seen_offsets

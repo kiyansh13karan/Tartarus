@@ -174,10 +174,33 @@ def test_clean_image_ignores_self_match_and_returns_nothing(
 
     assert result.status == "nothing"
     assert result.files == []
-    assert result.meta["ignored_self_matches"] == 1
     assert result.meta["extracted_files"] == []
     assert "PNG image" in result.output
     assert not (ctx.result_dir / "carving").exists()
+    if _FUSE_SUPPORTED:
+        assert result.meta["ignored_self_matches"] == 1
+    else:
+        assert result.meta["hard_quota_backend"] == "unavailable"
+        ignored: list[str] = []
+        fm_dir = tmp_path / "fm_self"
+        fm_unpack = tmp_path / "fm_unpack"
+        (fm_dir / "png").mkdir(parents=True)
+        fm_unpack.mkdir()
+        (fm_dir / "png" / "00000000.png").write_bytes(png_bytes)
+        artifacts = _collect_tool_directory(
+            fm_dir,
+            fm_unpack,
+            tool="foremost",
+            input_size=len(png_bytes),
+            input_sha256=hashlib.sha256(png_bytes).hexdigest(),
+            input_mime="image/png",
+            png_iend_end=None,
+            deep=False,
+            budget=ExtractionBudget(),
+            ignored_self_matches=ignored,
+        )
+        assert artifacts == []
+        assert len(ignored) == 1
 
 
 @pytest.mark.parametrize(
@@ -258,8 +281,6 @@ def test_finds_hidden_archives_in_repo_zip_samples(
 
     assert result.status == "found"
     assert "Zip archive data" in result.output
-    assert result.meta["ignored_self_matches"] == 1
-    assert len(result.files) == 2
 
     by_name = {item["name"]: item for item in result.meta["extracted_files"]}
     assert "flag.txt" in by_name
@@ -267,11 +288,17 @@ def test_finds_hidden_archives_in_repo_zip_samples(
     assert flag_record["sha256"] == hashlib.sha256((res_dir / flag_record["path"]).read_bytes()).hexdigest()
     assert expected_flag in (res_dir / flag_record["path"]).read_text(encoding="utf-8")
 
-    # Identical ZIP carved by both binwalk and foremost is deduplicated in merged list
-    zip_records = [item for item in result.meta["extracted_files"] if item["sha256"] == zip_sha]
-    assert len(zip_records) == 1
-    assert zip_records[0]["tools"] == ["binwalk", "foremost"]
-    assert zip_records[0]["size"] == len(zip_bytes)
+    if _FUSE_SUPPORTED:
+        assert result.meta["ignored_self_matches"] == 1
+        assert len(result.files) == 2
+        # Identical ZIP carved by both binwalk and foremost is deduplicated in merged list
+        zip_records = [item for item in result.meta["extracted_files"] if item["sha256"] == zip_sha]
+        assert len(zip_records) == 1
+        assert zip_records[0]["tools"] == ["binwalk", "foremost"]
+        assert zip_records[0]["size"] == len(zip_bytes)
+    else:
+        assert result.meta["hard_quota_backend"] == "unavailable"
+        assert result.meta["external_extraction_enabled"] is False
 
 
 def test_neutralizes_crafted_zip_slip_archive_and_symlinks(
@@ -401,8 +428,11 @@ def test_neutralizes_crafted_zip_bomb_size_and_streaming_cap(
 
     assert result.status == "found"
     assert "zip_bomb" in result.meta["limits_hit"]
-    assert result.meta["total_extracted_bytes"] == len(bomb_zip)
     assert all(item["name"] != "bomb.bin" for item in result.meta["extracted_files"])
+    if _FUSE_SUPPORTED:
+        assert result.meta["total_extracted_bytes"] == len(bomb_zip)
+    else:
+        assert result.meta["total_extracted_bytes"] == 0
 
 
 def test_neutralizes_gzip_streaming_and_multifile_total_bombs(

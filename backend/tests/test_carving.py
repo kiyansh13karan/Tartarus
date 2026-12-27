@@ -23,11 +23,15 @@ import pytest
 
 from app.analyzers import AnalyzerContext, get_default_registry, run_analyzer
 from app.analyzers.carving import (
+    DEFAULT_MAX_EXTRACTED_BYTES,
     DEFAULT_MAX_EXTRACTED_FILES,
     DEFAULT_MAX_RECURSION_DEPTH,
     CarvingAnalyzer,
     ExtractionBudget,
     ExtractionLimits,
+    _collect_tool_directory,
+    _prune_watch_dir,
+    _QuotaFuseMount,
     _safe_extract_archive,
     parse_binwalk_output,
     parse_foremost_audit,
@@ -463,6 +467,42 @@ def test_neutralizes_gzip_streaming_and_multifile_total_bombs(
     assert budget_multi.total_bytes == 100 * 1024
 
 
+def _fuse_supported() -> bool:
+    """Return True when `/dev/fuse` + fusermount can mount in this environment."""
+    if os.name != "posix":
+        return False
+    if (shutil.which("fusermount3") or shutil.which("fusermount")) is None:
+        return False
+    if not os.access("/dev/fuse", os.R_OK | os.W_OK):
+        return False
+    import tempfile
+
+    with tempfile.TemporaryDirectory(prefix="fuse-probe-") as tmp_str:
+        root = Path(tmp_str)
+        mnt = root / "mnt"
+        back = root / "back"
+        mnt.mkdir()
+        back.mkdir()
+        probe = _QuotaFuseMount(
+            mountpoint=mnt,
+            backing=back,
+            max_bytes=4096,
+            max_files=4,
+            skip_names=frozenset(),
+            budget=ExtractionBudget(),
+            tool="probe",
+            on_violation=lambda _pid: None,
+        )
+        ok = probe.start()
+        if ok:
+            probe.close()
+        return ok
+
+
+_FUSE_SUPPORTED = _fuse_supported()
+
+
+@pytest.mark.skipif(not _FUSE_SUPPORTED, reason="FUSE hard quota mount required for external tool symlink test")
 def test_neutralizes_disk_symlink_escape_in_tool_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -649,19 +689,20 @@ def test_both_tools_permission_error_returns_error(
     assert res.meta["binwalk_failed"] is True
     assert res.meta["foremost_failed"] is True
 
-    # Also verify deep=True when binwalk scan succeeds cleanly but extraction & foremost raise PermissionError
-    deep_ctx = _make_ctx(tmp_path, content=_minimal_png_bytes(), deep=True)
+    if _FUSE_SUPPORTED:
+        # Also verify deep=True when binwalk scan succeeds cleanly but extraction & foremost raise PermissionError
+        deep_ctx = _make_ctx(tmp_path, content=_minimal_png_bytes(), deep=True)
 
-    def extract_perm_err(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
-        if argv[0] == "binwalk" and "-e" not in argv:
-            return RunResult(0, "", "", False, False)
-        raise PermissionError("permission denied")
+        def extract_perm_err(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+            if argv[0] == "binwalk" and "-e" not in argv:
+                return RunResult(0, "", "", False, False)
+            raise PermissionError("permission denied")
 
-    monkeypatch.setattr("app.analyzers.carving.run_tool", extract_perm_err)
-    deep_res = CarvingAnalyzer().run(deep_ctx)
-    assert deep_res.status == "error"
-    assert deep_res.meta["binwalk_failed"] is True
-    assert deep_res.meta["foremost_failed"] is True
+        monkeypatch.setattr("app.analyzers.carving.run_tool", extract_perm_err)
+        deep_res = CarvingAnalyzer().run(deep_ctx)
+        assert deep_res.status == "error"
+        assert deep_res.meta["binwalk_failed"] is True
+        assert deep_res.meta["foremost_failed"] is True
 
     # One PermissionError + other FileNotFoundError -> error; one PermissionError + other timeout -> timeout
     def perm_plus_missing(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
@@ -686,7 +727,6 @@ def test_collect_checks_count_and_size_before_hashing_oversized_files(
 ) -> None:
     import app.analyzers.carving as carving_mod
 
-    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
     hashed_paths: list[str] = []
     real_sha256_file = carving_mod._sha256_file
 
@@ -696,37 +736,60 @@ def test_collect_checks_count_and_size_before_hashing_oversized_files(
 
     monkeypatch.setattr(carving_mod, "_sha256_file", tracking_sha256_file)
 
-    def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
-        if argv[0] == "binwalk" and "-e" not in argv:
-            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
-        if argv[0] == "binwalk" and "-e" in argv:
-            out_dir = Path(argv[argv.index("--directory") + 1])
-            out_dir.mkdir(parents=True, exist_ok=True)
-            # Write two files (sorted): huge.bin exceeds max_single_file_bytes;
-            # small_1.bin & small_2.bin hit max_files=1 so small_2.bin is skipped before hashing.
-            (out_dir / "huge.bin").write_bytes(b"H" * (128 * 1024))
-            (out_dir / "small_1.bin").write_bytes(b"ok-1")
-            (out_dir / "small_2.bin").write_bytes(b"ok-2")
-            return RunResult(0, "", "", False, False)
-        return RunResult(0, "", "", False, False)
-
-    monkeypatch.setattr(carving_mod, "run_tool", fake_run_tool)
-
-    analyzer = CarvingAnalyzer(
-        limits=ExtractionLimits(
-            max_total_bytes=1024 * 1024,
-            max_single_file_bytes=32 * 1024,
-            max_files=1,
-        )
+    limits = ExtractionLimits(
+        max_total_bytes=1024 * 1024,
+        max_single_file_bytes=32 * 1024,
+        max_files=1,
     )
-    res = analyzer.run(ctx)
+    direct_tool_dir = tmp_path / "direct_tool"
+    direct_unpack = tmp_path / "direct_unpack"
+    direct_tool_dir.mkdir()
+    direct_unpack.mkdir()
+    (direct_tool_dir / "huge.bin").write_bytes(b"H" * (128 * 1024))
+    (direct_tool_dir / "small_1.bin").write_bytes(b"ok-1")
+    (direct_tool_dir / "small_2.bin").write_bytes(b"ok-2")
 
-    assert res.status == "found"
+    artifacts = _collect_tool_directory(
+        direct_tool_dir,
+        direct_unpack,
+        tool="binwalk",
+        input_size=123,
+        input_sha256="0" * 64,
+        input_mime="image/png",
+        png_iend_end=None,
+        deep=False,
+        budget=ExtractionBudget(limits=limits),
+    )
+    assert [a.display_name for a in artifacts] == ["small_1.bin"]
     assert "huge.bin" not in hashed_paths
     assert "small_2.bin" not in hashed_paths
     assert hashed_paths == ["small_1.bin"]
 
+    if _FUSE_SUPPORTED:
+        hashed_paths.clear()
+        ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
 
+        def fake_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+            if argv[0] == "binwalk" and "-e" not in argv:
+                return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+            if argv[0] == "binwalk" and "-e" in argv:
+                out_dir = Path(argv[argv.index("--directory") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "huge.bin").write_bytes(b"H" * (128 * 1024))
+                (out_dir / "small_1.bin").write_bytes(b"ok-1")
+                (out_dir / "small_2.bin").write_bytes(b"ok-2")
+                return RunResult(0, "", "", False, False)
+            return RunResult(0, "", "", False, False)
+
+        monkeypatch.setattr(carving_mod, "run_tool", fake_run_tool)
+        res = CarvingAnalyzer(limits=limits).run(ctx)
+        assert res.status == "found"
+        assert "huge.bin" not in hashed_paths
+        assert "small_2.bin" not in hashed_paths
+        assert hashed_paths == ["small_1.bin"]
+
+
+@pytest.mark.skipif(not _FUSE_SUPPORTED, reason="FUSE hard quota mount required for external writer guard test")
 def test_enforces_byte_and_file_count_limits_during_tool_extraction_and_bounds_peak_temp_usage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -812,35 +875,56 @@ def test_peak_temp_usage_counts_oversized_rejected_file_before_pruning(
 ) -> None:
     import app.analyzers.carving as carving_mod
 
-    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
-
-    def oversized_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
-        if argv[0] == "binwalk" and "-e" not in argv:
-            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
-        if argv[0] == "binwalk" and "-e" in argv:
-            out_dir = Path(argv[argv.index("--directory") + 1])
-            out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "oversized.bin").write_bytes(b"Z" * 1024)
-            return RunResult(0, "", "", False, False)
-        return RunResult(0, "", "", False, False)
-
-    monkeypatch.setattr(carving_mod, "run_tool", oversized_run_tool)
-
-    analyzer = CarvingAnalyzer(
-        limits=ExtractionLimits(
-            max_total_bytes=64 * 1024,
-            max_single_file_bytes=256,
-            max_files=10,
-        )
+    watch = tmp_path / "watch"
+    watch.mkdir()
+    (watch / "oversized.bin").write_bytes(b"Z" * 1024)
+    prune_budget = ExtractionBudget(
+        limits=ExtractionLimits(max_total_bytes=64 * 1024, max_single_file_bytes=256, max_files=10)
     )
-    res = analyzer.run(ctx)
+    observed, tripped = _prune_watch_dir(
+        watch,
+        max_total_bytes=64 * 1024,
+        max_single_file_bytes=256,
+        max_files=10,
+        skip_names=frozenset(),
+        budget=prune_budget,
+        tool="binwalk",
+    )
+    assert tripped is True
+    assert observed == 1024
+    assert not (watch / "oversized.bin").exists()
 
-    assert res.status == "found"
-    assert "zip_bomb" in res.meta["limits_hit"]
-    assert res.meta["peak_temp_bytes"] >= 1024
-    assert res.meta["extracted_file_count"] == 0
+    if _FUSE_SUPPORTED:
+        ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+
+        def oversized_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+            if argv[0] == "binwalk" and "-e" not in argv:
+                return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+            if argv[0] == "binwalk" and "-e" in argv:
+                out_dir = Path(argv[argv.index("--directory") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "oversized.bin").write_bytes(b"Z" * 1024)
+                return RunResult(0, "", "", False, False)
+            return RunResult(0, "", "", False, False)
+
+        monkeypatch.setattr(carving_mod, "run_tool", oversized_run_tool)
+
+        analyzer = CarvingAnalyzer(
+            limits=ExtractionLimits(
+                max_total_bytes=64 * 1024,
+                max_single_file_bytes=256,
+                max_files=10,
+            )
+        )
+        res = analyzer.run(ctx)
+
+        assert res.status == "found"
+        assert "zip_bomb" in res.meta["limits_hit"]
+        assert res.meta["peak_temp_bytes"] >= 1024
+        assert res.meta["extracted_file_count"] == 0
 
 
+@pytest.mark.skipif(not _FUSE_SUPPORTED, reason="FUSE hard quota mount required for external process group kill test")
 def test_monitor_kills_only_offending_tool_process_group(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -894,6 +978,7 @@ def test_monitor_kills_only_offending_tool_process_group(
         unrelated.wait(timeout=5)
 
 
+@pytest.mark.skipif(not _FUSE_SUPPORTED, reason="FUSE hard quota mount required for external file count guard test")
 def test_enforces_file_count_limit_during_tool_extraction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -992,6 +1077,140 @@ def test_live_tools_extract_repo_zip_samples(
 
     assert result.status == "found"
     assert result.files
+    assert any(
+        expected_flag in (res_dir / rel).read_text(encoding="utf-8", errors="replace")
+        for rel in result.files
+    )
+
+
+def test_fuse_unavailable_disables_unguarded_external_extraction_with_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
+
+    calls: list[list[str]] = []
+
+    def tracking_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        calls.append(list(argv))
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", tracking_run_tool)
+
+    clean_dir = tmp_path / "clean"
+    clean_dir.mkdir()
+    clean_ctx = _make_ctx(clean_dir, content=_minimal_png_bytes())
+    clean_res = CarvingAnalyzer().run(clean_ctx)
+
+    assert clean_res.status == "nothing"
+    assert clean_res.meta["hard_quota_backend"] == "unavailable"
+    assert clean_res.meta["external_extraction_enabled"] is False
+    assert "Hard storage quota mount unavailable" in clean_res.meta["extraction_diagnostic"]
+    assert "Hard Quota Guard: unavailable" in clean_res.output
+    assert any(cmd[0] == "foremost" and "-w" in cmd for cmd in calls)
+    assert not any(cmd[0] == "binwalk" and "-e" in cmd for cmd in calls)
+
+    # Even with non_cover_signatures, binwalk -e must NOT be invoked unguarded when FUSE fails
+    calls.clear()
+
+    def sig_only_run_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        calls.append(list(argv))
+        if argv[0] == "binwalk" and "-e" not in argv:
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", sig_only_run_tool)
+    sig_dir = tmp_path / "sig"
+    sig_dir.mkdir()
+    sig_ctx = _make_ctx(sig_dir, content=_minimal_png_bytes())
+    sig_res = CarvingAnalyzer().run(sig_ctx)
+
+    assert sig_res.status == "found"
+    assert sig_res.meta["external_extraction_enabled"] is False
+    assert not any(cmd[0] == "binwalk" and "-e" in cmd for cmd in calls)
+
+
+def test_fuse_unavailable_bounded_fallback_blocks_zip_bomb_and_zip_slip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
+
+    def scan_only(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            assert "-e" not in argv
+            return RunResult(0, "100 0x64 Zip archive data\n", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", scan_only)
+
+    bomb_zip = _build_zip_bytes(
+        [
+            ("../../etc/passwd", b"evil", None),
+            ("huge_bomb.bin", b"A" * (5 * 1024 * 1024), zipfile.ZIP_DEFLATED),
+        ]
+    )
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes() + bomb_zip)
+    max_total = 512 * 1024
+    res = CarvingAnalyzer(
+        limits=ExtractionLimits(
+            max_total_bytes=max_total,
+            max_single_file_bytes=256 * 1024,
+            max_files=10,
+        )
+    ).run(ctx)
+
+    assert res.status == "found"
+    assert res.meta["hard_quota_backend"] == "unavailable"
+    assert res.meta["external_extraction_enabled"] is False
+    assert "zip_slip" in res.meta["limits_hit"]
+    assert "zip_bomb" in res.meta["limits_hit"]
+    assert res.meta["peak_temp_bytes"] <= max_total
+    assert res.meta["total_extracted_bytes"] <= max_total
+
+
+@pytest.mark.skipif(
+    shutil.which("binwalk") is None or shutil.which("foremost") is None,
+    reason="binwalk and foremost binaries are required",
+)
+@pytest.mark.parametrize(
+    ("image_rel", "meta_rel"),
+    [
+        ("appended-zip/s4meer-dev.png", "appended-zip/s4meer-dev.json"),
+        ("zip/sauravkrsingh19.png", "zip/sauravkrsingh19.json"),
+        ("zip/Taskmaster-afk.jpg", "zip/Taskmaster-afk.json"),
+        ("zip/tejasv01.png", "zip/tejasv01.json"),
+    ],
+)
+def test_fuse_unavailable_extracts_all_repo_zip_samples(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    image_rel: str,
+    meta_rel: str,
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
+
+    sample_path = SAMPLES_DIR / image_rel
+    expected_flag = json.loads((SAMPLES_DIR / meta_rel).read_text(encoding="utf-8"))["flag"]
+    mime = "image/jpeg" if sample_path.suffix.lower() in {".jpg", ".jpeg"} else "image/png"
+    res_dir = tmp_path / "results"
+    res_dir.mkdir()
+
+    result = CarvingAnalyzer().run(
+        AnalyzerContext(file_path=sample_path, result_dir=res_dir, mime=mime)
+    )
+
+    assert result.status == "found"
+    assert result.meta["hard_quota_backend"] == "unavailable"
+    assert result.meta["external_extraction_enabled"] is False
+    assert result.meta["peak_temp_bytes"] > 0
+    assert result.meta["peak_temp_bytes"] <= DEFAULT_MAX_EXTRACTED_BYTES
     assert any(
         expected_flag in (res_dir / rel).read_text(encoding="utf-8", errors="replace")
         for rel in result.files

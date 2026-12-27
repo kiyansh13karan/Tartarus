@@ -6,6 +6,7 @@ import bz2
 import errno
 import gzip
 import hashlib
+import io
 import lzma
 import os
 import re
@@ -21,8 +22,8 @@ import threading
 import uuid
 import zipfile
 import zlib
-from collections.abc import Callable
-from contextlib import suppress
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from stat import S_ISREG
@@ -408,14 +409,8 @@ def _ensure_safe_disk_entry(candidate: Path, root: Path) -> tuple[Path, int]:
     return resolved_candidate, final_stat.st_size
 
 
-def _detect_archive_kind(path: Path) -> str | None:
-    """Detect archive/compressed container type from magic bytes."""
-    try:
-        with path.open("rb") as fh:
-            head = fh.read(265)
-    except OSError:
-        return None
-
+def _detect_archive_kind_from_bytes(head: bytes) -> str | None:
+    """Detect archive/compressed container type from header magic bytes."""
     if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return "zip"
     if head.startswith(b"\x1f\x8b\x08"):
@@ -427,6 +422,74 @@ def _detect_archive_kind(path: Path) -> str | None:
     if len(head) >= 262 and head[257:262] == b"ustar":
         return "tar"
     return None
+
+
+def _detect_archive_kind(path: Path) -> str | None:
+    """Detect archive/compressed container type from magic bytes."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(265)
+    except OSError:
+        return None
+    return _detect_archive_kind_from_bytes(head)
+
+
+class _OffsetSliceIO(io.RawIOBase):
+    """Read-only seekable binary view over ``[start_offset, start_offset + length)``."""
+
+    def __init__(self, base: BinaryIO, start_offset: int, length: int) -> None:
+        self._base = base
+        self._start = max(0, start_offset)
+        self._length = max(0, length)
+        self._pos = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._pos
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            target = offset
+        elif whence == io.SEEK_CUR:
+            target = self._pos + offset
+        elif whence == io.SEEK_END:
+            target = self._length + offset
+        else:
+            raise ValueError(f"Invalid whence: {whence}")
+        if target < 0:
+            raise ValueError("Negative seek position")
+        self._pos = min(target, self._length)
+        return self._pos
+
+    def readinto(self, buffer: bytearray | memoryview) -> int:
+        remaining = self._length - self._pos
+        if remaining <= 0:
+            return 0
+        to_read = min(len(buffer), remaining)
+        self._base.seek(self._start + self._pos)
+        chunk = self._base.read(to_read)
+        n = len(chunk)
+        buffer[:n] = chunk
+        self._pos += n
+        return n
+
+    def read(self, size: int | None = -1) -> bytes:
+        remaining = self._length - self._pos
+        if remaining <= 0:
+            return b""
+        to_read = remaining if size is None or size < 0 else min(size, remaining)
+        self._base.seek(self._start + self._pos)
+        chunk = self._base.read(to_read)
+        self._pos += len(chunk)
+        return chunk
+
+    def read1(self, size: int = -1) -> bytes:
+        return self.read(size)
 
 
 def _stream_to_file_bounded(
@@ -517,20 +580,43 @@ def _stream_to_file_bounded(
     return written, digest.hexdigest()
 
 
-def _safe_extract_archive(
-    archive_path: Path,
+@contextmanager
+def _open_compressed_stream(source: Path | BinaryIO, kind: str) -> Iterator[Any]:
+    """Open a gzip, bzip2, or xz file path or seekable stream with ``with`` management."""
+    if isinstance(source, Path):
+        if kind == "gzip":
+            with gzip.open(source, "rb") as fh:
+                yield fh
+        elif kind == "bzip2":
+            with bz2.open(source, "rb") as fh:
+                yield fh
+        else:
+            with lzma.open(source, "rb") as fh:
+                yield fh
+    elif kind == "gzip":
+        with gzip.GzipFile(fileobj=source, mode="rb") as fh:
+            yield fh
+    elif kind == "bzip2":
+        with bz2.BZ2File(source, mode="rb") as fh:
+            yield fh
+    else:
+        with lzma.LZMAFile(source, mode="rb") as fh:
+            yield fh
+
+
+def _safe_extract_stream(
+    stream_source: Path | BinaryIO,
     unpack_root: Path,
     *,
+    kind: str,
     budget: ExtractionBudget,
     tool: str,
     depth: int,
     archive_label: str,
+    compressed_size: int | None = None,
+    record_corrupt_warning: bool = True,
 ) -> list[StagedArtifact]:
-    """Safely unpack ZIP/TAR/GZ/BZ2/XZ archives with zip-slip and zip-bomb guards."""
-    kind = _detect_archive_kind(archive_path)
-    if kind is None:
-        return []
-
+    """Safely unpack ZIP/TAR/GZ/BZ2/XZ streams with zip-slip and zip-bomb guards."""
     if depth > budget.limits.max_recursion_depth:
         budget.record_warning(
             "recursion_depth_limit",
@@ -568,7 +654,7 @@ def _safe_extract_archive(
 
     if kind == "zip":
         try:
-            with zipfile.ZipFile(archive_path, "r") as zf:
+            with zipfile.ZipFile(stream_source, "r") as zf:
                 for info in zf.infolist():
                     if info.is_dir():
                         try:
@@ -609,10 +695,11 @@ def _safe_extract_archive(
                             break
                         continue
                     except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError, OSError) as exc:
-                        budget.record_warning(
-                            "corrupt_archive",
-                            f"Corrupt ZIP member {info.filename!r}: {type(exc).__name__}",
-                        )
+                        if record_corrupt_warning:
+                            budget.record_warning(
+                                "corrupt_archive",
+                                f"Corrupt ZIP member {info.filename!r}: {type(exc).__name__}",
+                            )
                         continue
 
                     results.append(
@@ -628,15 +715,20 @@ def _safe_extract_archive(
                     )
                     _maybe_recurse(target, rel.as_posix())
         except (zipfile.BadZipFile, OSError) as exc:
-            budget.record_warning(
-                "corrupt_archive",
-                f"Could not read ZIP archive {archive_label}: {type(exc).__name__}",
-            )
+            if record_corrupt_warning:
+                budget.record_warning(
+                    "corrupt_archive",
+                    f"Could not read ZIP archive {archive_label}: {type(exc).__name__}",
+                )
         return results
 
     if kind == "tar":
         try:
-            with tarfile.open(archive_path, "r:*") as tf:
+            with (
+                tarfile.open(stream_source, "r:*")
+                if isinstance(stream_source, Path)
+                else tarfile.open(fileobj=stream_source, mode="r:*")
+            ) as tf:
                 for member in tf.getmembers():
                     if member.isdir():
                         try:
@@ -670,10 +762,11 @@ def _safe_extract_archive(
                             break
                         continue
                     except (tarfile.TarError, EOFError, OSError) as exc:
-                        budget.record_warning(
-                            "corrupt_archive",
-                            f"Corrupt TAR member {member.name!r}: {type(exc).__name__}",
-                        )
+                        if record_corrupt_warning:
+                            budget.record_warning(
+                                "corrupt_archive",
+                                f"Corrupt TAR member {member.name!r}: {type(exc).__name__}",
+                            )
                         continue
 
                     results.append(
@@ -689,21 +782,23 @@ def _safe_extract_archive(
                     )
                     _maybe_recurse(target, rel.as_posix())
         except (tarfile.TarError, EOFError, OSError) as exc:
-            budget.record_warning(
-                "corrupt_archive",
-                f"Could not read TAR archive {archive_label}: {type(exc).__name__}",
-            )
+            if record_corrupt_warning:
+                budget.record_warning(
+                    "corrupt_archive",
+                    f"Could not read TAR archive {archive_label}: {type(exc).__name__}",
+                )
         return results
 
-    opener = {"gzip": gzip.open, "bzip2": bz2.open, "xz": lzma.open}[kind]
-    inner_name = archive_path.stem or "decompressed.bin"
-    if inner_name == archive_path.name:
-        inner_name = f"{archive_path.name}.out"
+    raw_name = stream_source.stem if isinstance(stream_source, Path) else archive_label
+    inner_name = raw_name or "decompressed.bin"
+    if isinstance(stream_source, Path) and inner_name == stream_source.name:
+        inner_name = f"{stream_source.name}.out"
     try:
         rel = _sanitize_member_path(inner_name)
         target = _next_target(rel)
-        compressed_size = archive_path.stat().st_size
-        with opener(archive_path, "rb") as stream:
+        if isinstance(stream_source, Path):
+            compressed_size = stream_source.stat().st_size
+        with _open_compressed_stream(stream_source, kind) as stream:
             size, sha256 = _stream_to_file_bounded(
                 stream,
                 target,
@@ -715,10 +810,11 @@ def _safe_extract_archive(
         budget.record_warning(exc.kind, exc.message, path=exc.path)
         return results
     except (OSError, EOFError, zlib.error, lzma.LZMAError) as exc:
-        budget.record_warning(
-            "corrupt_archive",
-            f"Could not decompress {kind} payload {archive_label}: {type(exc).__name__}",
-        )
+        if record_corrupt_warning:
+            budget.record_warning(
+                "corrupt_archive",
+                f"Could not decompress {kind} payload {archive_label}: {type(exc).__name__}",
+            )
         return results
 
     results.append(
@@ -734,6 +830,112 @@ def _safe_extract_archive(
     )
     _maybe_recurse(target, rel.as_posix())
     return results
+
+
+def _safe_extract_archive(
+    archive_path: Path,
+    unpack_root: Path,
+    *,
+    budget: ExtractionBudget,
+    tool: str,
+    depth: int,
+    archive_label: str,
+) -> list[StagedArtifact]:
+    """Safely unpack ZIP/TAR/GZ/BZ2/XZ archives with zip-slip and zip-bomb guards."""
+    kind = _detect_archive_kind(archive_path)
+    if kind is None:
+        return []
+    return _safe_extract_stream(
+        archive_path,
+        unpack_root,
+        kind=kind,
+        budget=budget,
+        tool=tool,
+        depth=depth,
+        archive_label=archive_label,
+    )
+
+
+def _extract_embedded_archives_bounded(
+    input_path: Path,
+    unpack_root: Path,
+    *,
+    signatures: list[BinwalkSignature],
+    input_mime: str,
+    png_iend_end: int | None,
+    budget: ExtractionBudget,
+) -> list[StagedArtifact]:
+    """Fallback bounded streaming extractor for embedded archives when FUSE is unavailable."""
+    input_size = input_path.stat().st_size
+    if input_size <= 0:
+        return []
+
+    candidates: list[tuple[int, str, bool]] = []
+    seen_offsets: set[int] = set()
+
+    with input_path.open("rb") as raw_fh:
+        for sig in signatures:
+            if sig.offset in seen_offsets or sig.offset < 0 or sig.offset >= input_size:
+                continue
+            raw_fh.seek(sig.offset)
+            head = raw_fh.read(265)
+            kind = _detect_archive_kind_from_bytes(head)
+            if kind is not None:
+                seen_offsets.add(sig.offset)
+                candidates.append((sig.offset, kind, True))
+
+        scan_start = png_iend_end if (input_mime == "image/png" and png_iend_end is not None) else 0
+        magic_table: tuple[tuple[bytes, str], ...] = (
+            (b"PK\x03\x04", "zip"),
+            (b"\xfd7zXZ\x00", "xz"),
+            (b"\x1f\x8b\x08", "gzip"),
+        )
+        raw_fh.seek(scan_start)
+        pos = scan_start
+        overlap = 8
+        tail = b""
+        while True:
+            block = raw_fh.read(_STREAM_CHUNK_BYTES)
+            if not block:
+                break
+            window = tail + block
+            base_offset = pos - len(tail)
+            for magic, kind in magic_table:
+                idx = window.find(magic)
+                while idx != -1:
+                    abs_offset = base_offset + idx
+                    if (
+                        abs_offset >= scan_start
+                        and abs_offset not in seen_offsets
+                        and (abs_offset > 0 or kind == "zip")
+                    ):
+                        seen_offsets.add(abs_offset)
+                        candidates.append((abs_offset, kind, False))
+                    idx = window.find(magic, idx + 1)
+            pos += len(block)
+            tail = window[-overlap:]
+
+        artifacts: list[StagedArtifact] = []
+        for offset, kind, from_sig in candidates:
+            if budget.remaining_files <= 0 or budget.remaining_bytes <= 0:
+                break
+            slice_len = input_size - offset
+            slice_stream = _OffsetSliceIO(raw_fh, offset, slice_len)
+            label = f"offset_{offset}.{kind}"
+            artifacts.extend(
+                _safe_extract_stream(
+                    slice_stream,
+                    unpack_root,
+                    kind=kind,
+                    budget=budget,
+                    tool="streaming",
+                    depth=1,
+                    archive_label=label,
+                    compressed_size=slice_len,
+                    record_corrupt_warning=from_sig,
+                )
+            )
+    return artifacts
 
 
 def _matches_input_image_type(suffix: str, input_mime: str) -> bool:
@@ -1597,8 +1799,9 @@ def _run_tool_with_disk_guard(
     tool: str,
     timeout: float,
     skip_names: frozenset[str] = frozenset(),
-) -> tuple[RunResult | None, bool, bool, bool]:
-    """Run ``run_tool`` while enforcing a hard storage cap and tracking the tool's process group."""
+    require_hard_quota: bool = True,
+) -> tuple[RunResult | None, bool, bool, bool, bool]:
+    """Run ``run_tool`` under hard FUSE quota; abort external carving if unmountable."""
     watch_dir.mkdir(parents=True, exist_ok=True)
     tool_cwd = cwd / f".work-{tool}-{uuid.uuid4().hex[:8]}"
     tool_cwd.mkdir(parents=True, exist_ok=True)
@@ -1649,6 +1852,14 @@ def _run_tool_with_disk_guard(
     )
     if not fuse_mount.start():
         fuse_mount = None
+
+    if fuse_mount is None and require_hard_quota:
+        with suppress(OSError):
+            backing_dir.rmdir()
+        with suppress(OSError):
+            tool_cwd.rmdir()
+        return None, True, False, False, False
+
     scan_dir = backing_dir if fuse_mount is not None else watch_dir
 
     def _monitor() -> None:
@@ -1726,7 +1937,7 @@ def _run_tool_with_disk_guard(
         budget.peak_temp_bytes,
         budget.total_bytes + int(guard_state["peak_bytes"]),
     )
-    return proc, available, bool(guard_state["tripped"]), launch_failed
+    return proc, available, bool(guard_state["tripped"]), launch_failed, fuse_mount is not None
 
 
 def _collect_tool_directory(
@@ -1946,9 +2157,14 @@ def _format_output(
     foremost_failed: bool,
     merged_files: list[dict[str, Any]],
     budget: ExtractionBudget,
+    hard_quota_backend: str,
+    extraction_diagnostic: str | None,
 ) -> str:
     """Format the binwalk signature table, foremost audit summary, and carved files."""
     lines: list[str] = [f"File: {filename}"]
+    lines.append(f"Hard Quota Guard: {hard_quota_backend}")
+    if extraction_diagnostic:
+        lines.append(f"Diagnostic: {extraction_diagnostic}")
 
     lines.append("")
     lines.append("Binwalk Signature Scan:")
@@ -2082,6 +2298,9 @@ class CarvingAnalyzer(BaseAnalyzer):
 
         staged_artifacts: list[StagedArtifact] = []
         step_timeout = max(5.0, self.timeout / 3.0)
+        hard_quota_backend = "fuse"
+        external_extraction_enabled = True
+        extraction_diagnostic: str | None = None
 
         with tempfile.TemporaryDirectory(prefix="carving-", dir=ctx.result_dir) as tmp_str:
             tmp_root = Path(tmp_str)
@@ -2118,7 +2337,13 @@ class CarvingAnalyzer(BaseAnalyzer):
                     ]
 
                 if not binwalk_timed_out and not binwalk_failed and (non_cover_signatures or ctx.deep):
-                    extract_proc, _, extract_tripped, extract_launch_failed = _run_tool_with_disk_guard(
+                    (
+                        extract_proc,
+                        _,
+                        extract_tripped,
+                        extract_launch_failed,
+                        binwalk_hard_quota,
+                    ) = _run_tool_with_disk_guard(
                         [
                             "binwalk",
                             "-e",
@@ -2134,7 +2359,11 @@ class CarvingAnalyzer(BaseAnalyzer):
                         budget=budget,
                         tool="binwalk",
                         timeout=step_timeout,
+                        require_hard_quota=True,
                     )
+                    if not binwalk_hard_quota:
+                        hard_quota_backend = "unavailable"
+                        external_extraction_enabled = False
                     if extract_launch_failed and not extract_tripped:
                         binwalk_failed = True
                     if extract_proc is not None:
@@ -2147,23 +2376,30 @@ class CarvingAnalyzer(BaseAnalyzer):
                         elif not extract_tripped and extract_proc.returncode not in (0, None):
                             binwalk_failed = True
 
-                staged_artifacts.extend(
-                    _collect_tool_directory(
-                        binwalk_dir,
-                        unpack_root,
-                        tool="binwalk",
-                        input_size=input_size,
-                        input_sha256=input_sha256,
-                        input_mime=input_mime,
-                        png_iend_end=png_iend_end,
-                        deep=ctx.deep,
-                        budget=budget,
-                        ignored_self_matches=ignored_self_matches,
-                    )
-                )
+                    if binwalk_hard_quota:
+                        staged_artifacts.extend(
+                            _collect_tool_directory(
+                                binwalk_dir,
+                                unpack_root,
+                                tool="binwalk",
+                                input_size=input_size,
+                                input_sha256=input_sha256,
+                                input_mime=input_mime,
+                                png_iend_end=png_iend_end,
+                                deep=ctx.deep,
+                                budget=budget,
+                                ignored_self_matches=ignored_self_matches,
+                            )
+                        )
 
-            # 2. Foremost carving & audit.txt parsing (guarded live during extraction)
-            foremost_proc, foremost_available, foremost_tripped, foremost_launch_failed = _run_tool_with_disk_guard(
+            # 2. Foremost carving under FUSE quota, or audit-only (-w) when FUSE is unavailable
+            (
+                foremost_proc,
+                foremost_available,
+                foremost_tripped,
+                foremost_launch_failed,
+                foremost_hard_quota,
+            ) = _run_tool_with_disk_guard(
                 ["foremost", "-i", input_path, "-o", str(foremost_dir), "-q"],
                 cwd=tmp_root,
                 watch_dir=foremost_dir,
@@ -2171,7 +2407,18 @@ class CarvingAnalyzer(BaseAnalyzer):
                 tool="foremost",
                 timeout=step_timeout,
                 skip_names=frozenset({"audit.txt"}),
+                require_hard_quota=True,
             )
+            if not foremost_hard_quota:
+                hard_quota_backend = "unavailable"
+                external_extraction_enabled = False
+                foremost_dir.mkdir(parents=True, exist_ok=True)
+                foremost_proc, foremost_available, foremost_launch_failed = _run_optional_tool(
+                    ["foremost", "-w", "-i", input_path, "-o", str(foremost_dir), "-q"],
+                    cwd=tmp_root,
+                    timeout=step_timeout,
+                )
+
             if foremost_launch_failed and not foremost_tripped:
                 foremost_failed = True
             if foremost_proc is not None:
@@ -2188,25 +2435,43 @@ class CarvingAnalyzer(BaseAnalyzer):
                     except OSError:
                         foremost_entries = []
 
-                audit_by_name = {entry.name: entry for entry in foremost_entries}
+                if foremost_hard_quota:
+                    audit_by_name = {entry.name: entry for entry in foremost_entries}
+                    staged_artifacts.extend(
+                        _collect_tool_directory(
+                            foremost_dir,
+                            unpack_root,
+                            tool="foremost",
+                            input_size=input_size,
+                            input_sha256=input_sha256,
+                            input_mime=input_mime,
+                            png_iend_end=png_iend_end,
+                            deep=ctx.deep,
+                            budget=budget,
+                            audit_by_name=audit_by_name,
+                            ignored_self_matches=ignored_self_matches,
+                            skip_names=frozenset({"audit.txt"}),
+                        )
+                    )
+
+            if not external_extraction_enabled:
+                extraction_diagnostic = (
+                    "Hard storage quota mount unavailable (/dev/fuse inaccessible); "
+                    "external binwalk -e and foremost disk carving disabled; using read-only scan "
+                    "plus bounded in-Python streaming archive extraction."
+                )
                 staged_artifacts.extend(
-                    _collect_tool_directory(
-                        foremost_dir,
+                    _extract_embedded_archives_bounded(
+                        ctx.file_path,
                         unpack_root,
-                        tool="foremost",
-                        input_size=input_size,
-                        input_sha256=input_sha256,
+                        signatures=non_cover_signatures,
                         input_mime=input_mime,
                         png_iend_end=png_iend_end,
-                        deep=ctx.deep,
                         budget=budget,
-                        audit_by_name=audit_by_name,
-                        ignored_self_matches=ignored_self_matches,
-                        skip_names=frozenset({"audit.txt"}),
                     )
                 )
 
-            if not binwalk_available and not foremost_available:
+            if not binwalk_available and not foremost_available and not staged_artifacts:
                 return AnalyzerResult(
                     status="error",
                     summary="binwalk and foremost binaries are not installed",
@@ -2233,10 +2498,15 @@ class CarvingAnalyzer(BaseAnalyzer):
             foremost_failed=foremost_failed,
             merged_files=merged_files,
             budget=budget,
+            hard_quota_backend=hard_quota_backend,
+            extraction_diagnostic=extraction_diagnostic,
         )
 
         meta: dict[str, Any] = {
             "tools": ["binwalk", "foremost"],
+            "hard_quota_backend": hard_quota_backend,
+            "external_extraction_enabled": external_extraction_enabled,
+            "extraction_diagnostic": extraction_diagnostic,
             "binwalk_available": binwalk_available,
             "binwalk_timed_out": binwalk_timed_out,
             "binwalk_failed": binwalk_failed,

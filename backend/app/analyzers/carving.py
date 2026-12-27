@@ -617,6 +617,7 @@ def _safe_extract_stream(
     archive_label: str,
     compressed_size: int | None = None,
     record_corrupt_warning: bool = True,
+    consumed_spans_out: list[tuple[int, int]] | None = None,
 ) -> list[StagedArtifact]:
     """Safely unpack ZIP/TAR/GZ/BZ2/XZ streams with zip-slip and zip-bomb guards."""
     if depth > budget.limits.max_recursion_depth:
@@ -657,6 +658,9 @@ def _safe_extract_stream(
     if kind == "zip":
         try:
             with zipfile.ZipFile(stream_source, "r") as zf:
+                start_dir = getattr(zf, "start_dir", 0)
+                if consumed_spans_out is not None and isinstance(start_dir, int) and start_dir > 0:
+                    consumed_spans_out.append((0, start_dir))
                 for info in zf.infolist():
                     if info.is_dir():
                         try:
@@ -716,7 +720,7 @@ def _safe_extract_stream(
                         )
                     )
                     _maybe_recurse(target, rel.as_posix())
-        except (zipfile.BadZipFile, OSError) as exc:
+        except (zipfile.BadZipFile, OSError, ValueError) as exc:
             if record_corrupt_warning:
                 budget.record_warning(
                     "corrupt_archive",
@@ -919,12 +923,16 @@ def _extract_embedded_archives_bounded(
             tail = window[-overlap:]
 
         artifacts: list[StagedArtifact] = []
+        processed_spans: list[tuple[int, int]] = []
         for offset, kind, from_sig in candidates:
             if budget.remaining_files <= 0 or budget.remaining_bytes <= 0:
                 break
+            if any(span_start <= offset < span_end for span_start, span_end in processed_spans):
+                continue
             slice_len = input_size - offset
             slice_stream = _OffsetSliceIO(raw_fh, offset, slice_len)
             label = f"offset_{offset}.{kind}"
+            rel_spans: list[tuple[int, int]] = []
             artifacts.extend(
                 _safe_extract_stream(
                     slice_stream,
@@ -936,8 +944,11 @@ def _extract_embedded_archives_bounded(
                     archive_label=label,
                     compressed_size=slice_len,
                     record_corrupt_warning=from_sig,
+                    consumed_spans_out=rel_spans,
                 )
             )
+            for rel_start, rel_end in rel_spans:
+                processed_spans.append((offset + rel_start, offset + rel_end))
     return artifacts
 
 
@@ -945,6 +956,11 @@ def _matches_input_image_type(suffix: str, input_mime: str) -> bool:
     ext = suffix.lower()
     expected = _MIME_EXTENSIONS.get(input_mime, frozenset())
     return ext in expected
+
+
+def _is_cover_foremost_entry(entry: ForemostEntry, *, input_mime: str) -> bool:
+    """Return True if a Foremost audit entry matches the original cover image at offset 0."""
+    return entry.offset == 0 and _matches_input_image_type(Path(entry.name).suffix, input_mime)
 
 
 def _pgid_for_pid(pid: int) -> tuple[int, int] | None:
@@ -2245,10 +2261,10 @@ def _read_foremost_audit_bounded(
     *,
     budget: ExtractionBudget,
     unlink_if_oversized: bool = True,
-) -> tuple[list[ForemostEntry], int, int, int, bool]:
+) -> tuple[list[ForemostEntry], int, int, int, bool, str | None]:
     """Read Foremost ``audit.txt`` up to a strict byte cap, counting size in *budget*.
 
-    Returns ``(entries, audit_size, bytes_read, effective_cap, truncated)``.
+    Returns ``(entries, audit_size, bytes_read, effective_cap, truncated, diagnostic)``.
     """
     read_cap = max(
         0,
@@ -2261,7 +2277,7 @@ def _read_foremost_audit_bounded(
     try:
         st = audit_path.lstat()
     except OSError:
-        return [], 0, 0, read_cap, False
+        return [], 0, 0, read_cap, False, None
 
     if stat.S_ISLNK(st.st_mode) or not S_ISREG(st.st_mode):
         budget.record_warning(
@@ -2269,7 +2285,7 @@ def _read_foremost_audit_bounded(
             "Rejected non-regular/symlink Foremost audit.txt",
             path="audit.txt",
         )
-        return [], 0, 0, read_cap, False
+        return [], 0, 0, read_cap, False, None
 
     audit_size = st.st_size
     budget.peak_temp_bytes = max(budget.peak_temp_bytes, budget.total_bytes + audit_size)
@@ -2278,18 +2294,17 @@ def _read_foremost_audit_bounded(
         with audit_path.open("rb") as fh:
             raw = fh.read(read_cap + 1)
     except OSError:
-        return [], audit_size, 0, read_cap, False
+        return [], audit_size, 0, read_cap, False, None
 
     truncated = len(raw) > read_cap or audit_size > read_cap
+    audit_diagnostic: str | None = None
     if truncated:
         raw = raw[:read_cap]
         text = raw.decode("utf-8", errors="replace")
         if "\n" in text:
             text = text.rsplit("\n", 1)[0]
-        budget.record_warning(
-            "audit_truncated",
-            f"Foremost audit.txt truncated to {len(raw)} B of {audit_size} B (cap {read_cap} B)",
-            path="audit.txt",
+        audit_diagnostic = (
+            f"Foremost audit.txt truncated to {len(raw)} B of {audit_size} B (cap {read_cap} B)"
         )
         if unlink_if_oversized:
             with suppress(OSError):
@@ -2301,7 +2316,7 @@ def _read_foremost_audit_bounded(
     budget.total_bytes += charged
     budget.peak_temp_bytes = max(budget.peak_temp_bytes, budget.total_bytes)
 
-    return parse_foremost_audit(text), audit_size, len(raw), read_cap, truncated
+    return parse_foremost_audit(text), audit_size, len(raw), read_cap, truncated, audit_diagnostic
 
 
 def _run_optional_tool(
@@ -2378,6 +2393,7 @@ class CarvingAnalyzer(BaseAnalyzer):
         audit_bytes_read = 0
         audit_max_bytes = min(self.limits.max_audit_bytes, self.limits.max_single_file_bytes, self.limits.max_total_bytes)
         audit_truncated = False
+        audit_diagnostic: str | None = None
 
         staged_artifacts: list[StagedArtifact] = []
         step_timeout = max(5.0, self.timeout / 3.0)
@@ -2518,6 +2534,7 @@ class CarvingAnalyzer(BaseAnalyzer):
                         audit_bytes_read,
                         audit_max_bytes,
                         audit_truncated,
+                        audit_diagnostic,
                     ) = _read_foremost_audit_bounded(
                         audit_path,
                         budget=budget,
@@ -2535,6 +2552,11 @@ class CarvingAnalyzer(BaseAnalyzer):
                         tool="foremost",
                     )
 
+                non_cover_foremost_entries = [
+                    entry
+                    for entry in foremost_entries
+                    if not _is_cover_foremost_entry(entry, input_mime=input_mime)
+                ]
                 if foremost_hard_quota:
                     audit_by_name = {entry.name: entry for entry in foremost_entries}
                     staged_artifacts.extend(
@@ -2553,6 +2575,14 @@ class CarvingAnalyzer(BaseAnalyzer):
                             skip_names=frozenset({"audit.txt"}),
                         )
                     )
+                else:
+                    ignored_self_matches.extend(
+                        entry.name
+                        for entry in foremost_entries
+                        if _is_cover_foremost_entry(entry, input_mime=input_mime)
+                    )
+            else:
+                non_cover_foremost_entries = []
 
             if not external_extraction_enabled:
                 extraction_diagnostic = (
@@ -2560,6 +2590,8 @@ class CarvingAnalyzer(BaseAnalyzer):
                     "external binwalk -e and foremost disk carving disabled; using read-only scan "
                     "plus bounded in-Python streaming archive extraction."
                 )
+                if audit_diagnostic:
+                    extraction_diagnostic = f"{extraction_diagnostic} {audit_diagnostic}"
                 staged_artifacts.extend(
                     _extract_embedded_archives_bounded(
                         ctx.file_path,
@@ -2570,6 +2602,8 @@ class CarvingAnalyzer(BaseAnalyzer):
                         budget=budget,
                     )
                 )
+            elif audit_diagnostic:
+                extraction_diagnostic = audit_diagnostic
 
             if not binwalk_available and not foremost_available and not staged_artifacts:
                 return AnalyzerResult(
@@ -2615,6 +2649,7 @@ class CarvingAnalyzer(BaseAnalyzer):
             "audit_bytes_read": audit_bytes_read,
             "audit_max_bytes": audit_max_bytes,
             "audit_truncated": audit_truncated,
+            "audit_diagnostic": audit_diagnostic,
             "binwalk_available": binwalk_available,
             "binwalk_timed_out": binwalk_timed_out,
             "binwalk_failed": binwalk_failed,
@@ -2624,6 +2659,7 @@ class CarvingAnalyzer(BaseAnalyzer):
             "signatures": [sig.to_dict() for sig in signatures],
             "non_cover_signatures": [sig.to_dict() for sig in non_cover_signatures],
             "foremost_audit": [entry.to_dict() for entry in foremost_entries],
+            "non_cover_foremost_audit": [entry.to_dict() for entry in non_cover_foremost_entries],
             "ignored_self_matches": len(ignored_self_matches),
             "extracted_files": merged_files,
             "extracted_file_count": len(merged_files),
@@ -2634,12 +2670,21 @@ class CarvingAnalyzer(BaseAnalyzer):
             "limits_hit": budget.limits_hit,
         }
 
-        if merged_files or non_cover_signatures or budget.security_warnings:
+        if (
+            merged_files
+            or non_cover_signatures
+            or non_cover_foremost_entries
+            or budget.security_warnings
+        ):
             parts: list[str] = []
             if merged_files:
                 parts.append(f"carved/extracted {len(merged_files)} file(s)")
             elif non_cover_signatures:
                 parts.append(f"detected {len(non_cover_signatures)} embedded signature(s)")
+            elif non_cover_foremost_entries:
+                parts.append(
+                    f"detected {len(non_cover_foremost_entries)} embedded file(s) in foremost audit"
+                )
             if budget.limits_hit:
                 parts.append(f"blocked {', '.join(budget.limits_hit)}")
             summary = f"Carving: {'; '.join(parts)}"[:500]

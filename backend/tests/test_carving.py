@@ -1249,6 +1249,88 @@ def test_fuse_unavailable_extracts_all_repo_zip_samples(
     )
 
 
+def test_fuse_unavailable_multi_file_appended_zip_recovers_all_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
+
+    png_bytes = _minimal_png_bytes()
+    two_file_zip = _build_zip_bytes(
+        [
+            ("first.txt", b"TARTARUS{first_member}", zipfile.ZIP_DEFLATED),
+            ("nested/second.txt", b"TARTARUS{second_member}", zipfile.ZIP_DEFLATED),
+        ]
+    )
+    first_hdr_off = len(png_bytes)
+    second_hdr_off = (png_bytes + two_file_zip).index(b"PK\x03\x04", first_hdr_off + 1)
+
+    def multi_header_binwalk(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            assert "-e" not in argv
+            return RunResult(
+                0,
+                (
+                    f"0 0x0 PNG image, 2 x 2\n"
+                    f"{first_hdr_off} 0x{first_hdr_off:X} Zip archive data, name: first.txt\n"
+                    f"{second_hdr_off} 0x{second_hdr_off:X} Zip archive data, name: nested/second.txt\n"
+                ),
+                "",
+                False,
+                False,
+            )
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", multi_header_binwalk)
+
+    ctx = _make_ctx(tmp_path, content=png_bytes + two_file_zip)
+    res = CarvingAnalyzer().run(ctx)
+
+    assert res.status == "found"
+    assert res.meta["hard_quota_backend"] == "unavailable"
+    assert res.meta["limits_hit"] == []
+    extracted_contents = {
+        (ctx.result_dir / rel).read_bytes() for rel in res.files
+    }
+    assert b"TARTARUS{first_member}" in extracted_contents
+    assert b"TARTARUS{second_member}" in extracted_contents
+
+
+def test_fuse_unavailable_foremost_only_pdf_hit_returns_found_and_filters_self_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.analyzers.carving as carving_mod
+
+    monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
+
+    def pdf_audit_only(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+        if argv[0] == "binwalk":
+            return RunResult(0, "0 0x0 PNG image, 2 x 2\n", "", False, False)
+        if argv[0] == "foremost":
+            out_dir = Path(argv[argv.index("-o") + 1])
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "audit.txt").write_text(
+                "0:\t00000000.png\t100 B\t0\t(2 x 2)\n"
+                "1:\t00002138.pdf\t10 KB\t2138\t\n",
+                encoding="utf-8",
+            )
+            return RunResult(0, "", "", False, False)
+        return RunResult(0, "", "", False, False)
+
+    monkeypatch.setattr(carving_mod, "run_tool", pdf_audit_only)
+
+    ctx = _make_ctx(tmp_path, content=_minimal_png_bytes())
+    res = CarvingAnalyzer().run(ctx)
+
+    assert res.status == "found"
+    assert res.meta["ignored_self_matches"] == 1
+    assert len(res.meta["non_cover_foremost_audit"]) == 1
+    assert res.meta["non_cover_foremost_audit"][0]["name"] == "00002138.pdf"
+    assert res.meta["non_cover_foremost_audit"][0]["offset"] == 2138
+    assert "00002138.pdf" in res.output
+
+
 def test_fuse_unavailable_caps_oversized_audit_and_counts_toward_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1256,8 +1338,8 @@ def test_fuse_unavailable_caps_oversized_audit_and_counts_toward_budget(
 
     monkeypatch.setattr(carving_mod._QuotaFuseMount, "start", lambda self: False)
 
-    # 1. Oversized audit.txt (> max_audit_bytes) must never be read via Path.read_text(),
-    #    must cap memory read at max_audit_bytes, and must report truncation explicitly.
+    # 1. Oversized audit.txt with zero detections must stay a diagnostic (status == "nothing"),
+    #    must never load unboundedly with Path.read_text(), and must report truncation.
     orig_read_text = Path.read_text
 
     def guarded_read_text(self: Path, *args, **kwargs) -> str:
@@ -1267,22 +1349,22 @@ def test_fuse_unavailable_caps_oversized_audit_and_counts_toward_budget(
 
     monkeypatch.setattr(Path, "read_text", guarded_read_text)
 
-    audit_lines = "".join(
-        f"{idx}:\t{idx:08d}.zip\t128 B\t{1000 + idx * 64}\t\n" for idx in range(10_000)
+    zero_detection_audit = "".join(
+        f"# Foremost comment line {idx:05d} with no carved entries\n" for idx in range(6_000)
     )
-    assert len(audit_lines.encode("utf-8")) > 256 * 1024
+    assert len(zero_detection_audit.encode("utf-8")) > 256 * 1024
 
-    def oversized_audit_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
+    def oversized_zero_audit_tool(argv: list[str], cwd=None, timeout: float = 30.0) -> RunResult:
         if argv[0] == "binwalk":
             return RunResult(0, "", "", False, False)
         if argv[0] == "foremost":
             out_dir = Path(argv[argv.index("-o") + 1])
             out_dir.mkdir(parents=True, exist_ok=True)
-            (out_dir / "audit.txt").write_text(audit_lines, encoding="utf-8")
+            (out_dir / "audit.txt").write_text(zero_detection_audit, encoding="utf-8")
             return RunResult(0, "", "", False, False)
         return RunResult(0, "", "", False, False)
 
-    monkeypatch.setattr(carving_mod, "run_tool", oversized_audit_tool)
+    monkeypatch.setattr(carving_mod, "run_tool", oversized_zero_audit_tool)
 
     oversized_dir = tmp_path / "oversized_audit"
     oversized_dir.mkdir()
@@ -1295,15 +1377,16 @@ def test_fuse_unavailable_caps_oversized_audit_and_counts_toward_budget(
         )
     ).run(ctx)
 
+    assert res.status == "nothing"
     assert res.meta["hard_quota_backend"] == "unavailable"
     assert res.meta["audit_truncated"] is True
     assert res.meta["audit_max_bytes"] == 512
     assert res.meta["audit_bytes_read"] == 512
-    assert res.meta["audit_bytes"] == len(audit_lines.encode("utf-8"))
-    assert "audit_truncated" in res.meta["limits_hit"]
+    assert res.meta["audit_bytes"] == len(zero_detection_audit.encode("utf-8"))
+    assert res.meta["audit_diagnostic"] is not None
+    assert "audit_truncated" not in res.meta["limits_hit"]
     assert "TRUNCATED" in res.output
-    assert res.meta["peak_temp_bytes"] >= len(audit_lines.encode("utf-8"))
-    assert len(res.meta["foremost_audit"]) >= 1
+    assert res.meta["peak_temp_bytes"] >= len(zero_detection_audit.encode("utf-8"))
 
     # 2. Verify audit.txt size counts toward the storage budget left for extraction:
     #    With 4096 B max_total_bytes and a 3072 B audit.txt, only 1024 B remains, so a

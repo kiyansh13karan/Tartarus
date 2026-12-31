@@ -246,48 +246,34 @@ export function buildArtifactDownloadUrl(submissionId, relativePath) {
 }
 
 /**
- * Extract summary metadata (filename, file type, dimensions, size, sha256, expiry)
- * cleanly from submission fields or analyzer metadata without inventing missing values.
+ * Extract summary metadata (filename, mime, dimensions, size, sha256, expiry)
+ * strictly from top-level submission API fields so analyzer metadata cannot spoof upload details.
  */
 export function extractSubmissionSummaryMeta(submission, submissionId) {
-  const results = Array.isArray(submission?.results) ? submission.results : [];
-  const metaBag = results.reduce((acc, item) => {
-    const meta = item?.output?.meta;
-    if (meta && typeof meta === 'object') {
-      return { ...acc, ...meta };
-    }
-    return acc;
-  }, {});
-
   const filename =
     (typeof submission?.filename === 'string' && submission.filename.trim()) ||
-    (typeof metaBag.filename === 'string' && metaBag.filename.trim()) ||
     `Submission ${submissionId}`;
 
   const mime =
     (typeof submission?.mime === 'string' && submission.mime.trim()) ||
     (typeof submission?.file_type === 'string' && submission.file_type.trim()) ||
-    (typeof metaBag.mime === 'string' && metaBag.mime.trim()) ||
-    (typeof metaBag.format === 'string' && metaBag.format.trim()) ||
     null;
 
   const sizeBytes =
-    (Number.isFinite(submission?.size) && submission.size) ||
-    (Number.isFinite(submission?.file_size) && submission.file_size) ||
-    (Number.isFinite(metaBag.size_bytes) && metaBag.size_bytes) ||
-    (Number.isFinite(metaBag.file_size) && metaBag.file_size) ||
-    null;
+    Number.isFinite(submission?.size) && submission.size >= 0
+      ? submission.size
+      : Number.isFinite(submission?.file_size) && submission.file_size >= 0
+        ? submission.file_size
+        : null;
 
-  const width = submission?.width ?? metaBag.width;
-  const height = submission?.height ?? metaBag.height;
+  const width = submission?.width;
+  const height = submission?.height;
   const dimensions =
-    (typeof submission?.dimensions === 'string' && submission.dimensions) ||
+    (typeof submission?.dimensions === 'string' && submission.dimensions.trim()) ||
     (Number.isFinite(width) && Number.isFinite(height) ? `${width} × ${height}` : null);
 
   const sha256 =
-    (typeof submission?.sha256 === 'string' && submission.sha256.trim()) ||
-    (typeof metaBag.sha256 === 'string' && metaBag.sha256.trim()) ||
-    null;
+    (typeof submission?.sha256 === 'string' && submission.sha256.trim()) || null;
 
   let expiresLabel = null;
   if (submission?.status === 'expired') {
@@ -310,7 +296,7 @@ export function extractSubmissionSummaryMeta(submission, submissionId) {
 
   return {
     filename,
-    fileTypeLabel: mime ? formatMimeLabel(mime, metaBag.color_type) : null,
+    fileTypeLabel: mime,
     sizeLabel: sizeBytes !== null ? formatBytes(sizeBytes) : null,
     dimensions,
     sha256,
@@ -320,19 +306,20 @@ export function extractSubmissionSummaryMeta(submission, submissionId) {
   };
 }
 
-function formatMimeLabel(mime, colorType) {
-  const upper = String(mime).replace(/^image\//i, '').toUpperCase();
-  if (colorType && typeof colorType === 'string') {
-    return `${upper}, ${colorType}`;
-  }
-  return upper;
-}
-
 function formatToolList(items) {
   if (!Array.isArray(items) || items.length === 0) return 'analyzers';
   if (items.length === 1) return items[0];
   if (items.length === 2) return `${items[0]} and ${items[1]}`;
   return `${items.slice(0, -1).join(', ')}, and ${items[items.length - 1]}`;
+}
+
+function formatPartialBreakdown(counts) {
+  const parts = [];
+  if (counts.nothing > 0) parts.push(`${counts.nothing} clean`);
+  if (counts.skipped > 0) parts.push(`${counts.skipped} skipped`);
+  if (counts.timeout > 0) parts.push(`${counts.timeout} timeout`);
+  if (counts.error > 0) parts.push(`${counts.error} error`);
+  return parts.join(', ');
 }
 
 /**
@@ -368,23 +355,61 @@ export function computeOverallVerdict(submission, normalizedTools) {
   }));
 
   const isPending = submission?.status === 'queued' || submission?.status === 'running';
+  const isFailed = submission?.status === 'failed';
+  const isExpired = submission?.status === 'expired';
   const bitplanesTool = normalizedTools.find((t) => t.tool === 'bitplanes') || null;
   const totalTools = Math.max(submission?.total_tools || 0, normalizedTools.length);
 
   let kind = 'clean';
   let label = 'Nothing found';
   let sealWord = 'Clean';
-  let description = `All ${normalizedTools.length} completed analyzers reported no hidden payloads.`;
-
-  if (submission?.verdict && typeof submission.verdict === 'string') {
-    label = submission.verdict;
-  }
+  let description =
+    counts.skipped > 0
+      ? `All ${counts.nothing} active analyzers reported no hidden payloads (${counts.skipped} skipped).`
+      : `All ${counts.nothing} completed analyzers reported no hidden payloads.`;
 
   if (isPending) {
     kind = 'running';
     label = submission.status === 'queued' ? 'Queued for analysis' : 'Analysis in progress';
     sealWord = `${submission.progress ?? 0}%`;
     description = `${submission.completed_tools ?? normalizedTools.length} of ${totalTools || '…'} tools finished. Results stream in automatically.`;
+  } else if (isFailed) {
+    if (detectedFlags.length > 0) {
+      kind = 'captured';
+      label =
+        detectedFlags.length === 1
+          ? 'Flag found (partial failure)'
+          : `${detectedFlags.length} flags found (partial failure)`;
+      sealWord = 'Captured';
+      const toolsList = formatToolList(detectedFlags[0].tools);
+      description = `Flag pattern detected by ${toolsList}, though the submission failed before completing all analyzers.`;
+    } else if (counts.found > 0) {
+      kind = 'findings';
+      label = 'Findings detected (partial failure)';
+      sealWord = 'Findings';
+      description = `${counts.found} of ${normalizedTools.length} completed analyzers surfaced anomalies before the submission failed.`;
+    } else if (normalizedTools.length === 0) {
+      kind = 'error';
+      label = 'Analysis failed';
+      sealWord = 'Failed';
+      description = 'The analysis pipeline stopped before tools could complete.';
+    } else {
+      const breakdown = formatPartialBreakdown(counts);
+      kind = 'error';
+      label = 'Analysis failed (partial results)';
+      sealWord = 'Failed';
+      description = `The submission failed before completing all analyzers (${breakdown || `${normalizedTools.length} recorded`}).`;
+    }
+  } else if (isExpired) {
+    kind = 'expired';
+    label = 'Submission expired';
+    sealWord = 'Expired';
+    description = 'Files and results for this submission were deleted after retention expiry.';
+  } else if (normalizedTools.length === 0) {
+    kind = 'empty';
+    label = 'No tool results';
+    sealWord = 'Empty';
+    description = 'This submission has no recorded tool outputs.';
   } else if (detectedFlags.length > 0) {
     kind = 'captured';
     label = detectedFlags.length === 1 ? 'Flag found' : `${detectedFlags.length} flags found`;
@@ -396,21 +421,20 @@ export function computeOverallVerdict(submission, normalizedTools) {
     label = 'Findings detected';
     sealWord = 'Findings';
     description = `${counts.found} of ${normalizedTools.length} analyzers surfaced anomalies worth inspecting.`;
-  } else if (submission?.status === 'failed' && normalizedTools.length === 0) {
-    kind = 'error';
-    label = 'Analysis failed';
-    sealWord = 'Failed';
-    description = 'The analysis pipeline stopped before tools could complete.';
-  } else if (normalizedTools.length === 0) {
-    kind = 'empty';
-    label = 'No tool results';
-    sealWord = 'Empty';
-    description = 'This submission has no recorded tool outputs.';
+  } else if (counts.skipped === normalizedTools.length) {
+    kind = 'skipped';
+    label = 'All tools skipped';
+    sealWord = 'Skipped';
+    description = `All ${normalizedTools.length} analyzers were skipped for this submission.`;
   } else if (counts.error > 0 || counts.timeout > 0) {
     kind = 'warning';
     label = 'Completed with warnings';
     sealWord = 'Review';
     description = `${counts.nothing} clean, ${counts.timeout} timeout, ${counts.error} error, ${counts.skipped} skipped.`;
+  }
+
+  if (submission?.verdict && typeof submission.verdict === 'string') {
+    label = submission.verdict;
   }
 
   return {

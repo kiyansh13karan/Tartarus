@@ -6,6 +6,7 @@ import {
   buildDemoSubmission,
   computeOverallVerdict,
   extractFlagsFromText,
+  extractSubmissionSummaryMeta,
   formatToolOutput,
   normalizeToolResults,
   resolveAnalyzerStatus,
@@ -51,6 +52,44 @@ test('resolveAnalyzerStatus maps all 5 tool statuses cleanly', () => {
   );
 });
 
+test('extractSubmissionSummaryMeta uses top-level submission API metadata and ignores analyzer spoofing', () => {
+  const realSha = 'a'.repeat(64);
+  const meta = extractSubmissionSummaryMeta(
+    {
+      submission_id: 'sub-real-1',
+      status: 'done',
+      filename: 'evidence.png',
+      mime: 'image/png',
+      size: 2048,
+      sha256: realSha,
+      expires_at: new Date(Date.now() + 90 * 60000).toISOString(),
+      results: [
+        {
+          tool: 'exif_strings',
+          status: 'ok',
+          summary: 'Comment',
+          output: {
+            analyzer_status: 'nothing',
+            meta: {
+              filename: 'spoofed.jpg',
+              mime: 'image/jpeg',
+              size_bytes: 999999,
+              sha256: 'f'.repeat(64),
+            },
+          },
+        },
+      ],
+    },
+    'sub-real-1',
+  );
+
+  assert.equal(meta.filename, 'evidence.png');
+  assert.equal(meta.fileTypeLabel, 'image/png');
+  assert.equal(meta.sizeLabel, '2.0 KB');
+  assert.equal(meta.sha256, realSha);
+  assert.equal(meta.shortSha256, 'aaaaaaaa…aaaaaa');
+});
+
 test('extractFlagsFromText and splitLineFlagSegments highlight flags without matching plain JSON', () => {
   const sample = '{"key": "val"} 0x6F835 TARTARUS{z1p_4ft3r_13nd} suffix';
   assert.deepEqual(extractFlagsFromText(sample), ['TARTARUS{z1p_4ft3r_13nd}']);
@@ -73,6 +112,88 @@ test('formatToolOutput extracts numbered lines and flagged line indices', () => 
   assert.ok(formatted.flaggedLineNumbers.has(2));
   assert.ok(!formatted.flaggedLineNumbers.has(1));
   assert.deepEqual(formatted.detectedFlags, ['TARTARUS{flag_here}']);
+});
+
+test('computeOverallVerdict handles failed submissions with partial results explicitly', () => {
+  const failedWithNothing = {
+    submission_id: 'sub-fail-partial',
+    status: 'failed',
+    results: [
+      {
+        tool: 'file_size',
+        status: 'ok',
+        summary: 'Valid PNG',
+        output: { analyzer_status: 'nothing', text: '' },
+        files: [],
+        duration_ms: 12,
+      },
+    ],
+  };
+
+  const verdictNothing = computeOverallVerdict(
+    failedWithNothing,
+    normalizeToolResults(failedWithNothing.results),
+  );
+  assert.equal(verdictNothing.kind, 'error');
+  assert.equal(verdictNothing.sealWord, 'Failed');
+  assert.equal(verdictNothing.label, 'Analysis failed (partial results)');
+  assert.match(verdictNothing.description, /1 clean/);
+
+  const failedWithFlag = {
+    submission_id: 'sub-fail-flag',
+    status: 'failed',
+    results: [
+      {
+        tool: 'strings',
+        status: 'ok',
+        summary: 'Found TARTARUS{early_hit}',
+        output: { analyzer_status: 'found', text: 'TARTARUS{early_hit}' },
+        files: [],
+        duration_ms: 20,
+      },
+    ],
+  };
+  const verdictFlag = computeOverallVerdict(
+    failedWithFlag,
+    normalizeToolResults(failedWithFlag.results),
+  );
+  assert.equal(verdictFlag.kind, 'captured');
+  assert.equal(verdictFlag.label, 'Flag found (partial failure)');
+  assert.match(verdictFlag.description, /failed before completing/i);
+});
+
+test('computeOverallVerdict handles all-skipped submissions explicitly', () => {
+  const allSkipped = {
+    submission_id: 'sub-all-skipped',
+    status: 'done',
+    results: [
+      {
+        tool: 'steghide',
+        status: 'skipped',
+        summary: 'Unsupported MIME',
+        output: { analyzer_status: 'skipped', text: '' },
+        files: [],
+        duration_ms: 0,
+      },
+      {
+        tool: 'outguess',
+        status: 'skipped',
+        summary: 'Unsupported MIME',
+        output: { analyzer_status: 'skipped', text: '' },
+        files: [],
+        duration_ms: 0,
+      },
+    ],
+  };
+
+  const verdict = computeOverallVerdict(
+    allSkipped,
+    normalizeToolResults(allSkipped.results),
+  );
+  assert.equal(verdict.kind, 'skipped');
+  assert.equal(verdict.sealWord, 'Skipped');
+  assert.equal(verdict.label, 'All tools skipped');
+  assert.match(verdict.description, /All 2 analyzers were skipped/i);
 });
 
 test('demo submissions support standard (all 5 states), 20 tools, and 0 tools', () => {

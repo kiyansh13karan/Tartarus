@@ -258,9 +258,11 @@ export default function ResultSummaryHeader({
                       ? 'nothing'
                       : verdict.kind === 'warning'
                         ? 'timeout'
-                        : verdict.kind === 'running'
-                          ? 'running'
-                          : 'error'
+                        : verdict.kind === 'skipped'
+                          ? 'skipped'
+                          : verdict.kind === 'running'
+                            ? 'running'
+                            : 'error'
                 }
                 labelOverride={verdict.sealWord}
                 flat

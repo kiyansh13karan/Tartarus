@@ -26,6 +26,12 @@ class SubmissionStatusResponse(BaseModel):
 
     submission_id: str
     status: PublicSubmissionStatus
+    filename: str
+    mime: str
+    size: int = Field(ge=0)
+    sha256: str
+    created_at: datetime
+    expires_at: datetime
     progress: int = Field(ge=0, le=100)
     completed_tools: int = Field(ge=0)
     total_tools: int = Field(ge=0)
@@ -114,6 +120,12 @@ async def get_submission_status(
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="expired",
+            filename=submission.filename,
+            mime=submission.mime,
+            size=submission.size,
+            sha256=submission.sha256,
+            created_at=submission.created_at,
+            expires_at=submission.expires_at,
             progress=0,
             completed_tools=0,
             total_tools=0,
@@ -128,6 +140,12 @@ async def get_submission_status(
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="done",
+            filename=submission.filename,
+            mime=submission.mime,
+            size=submission.size,
+            sha256=submission.sha256,
+            created_at=submission.created_at,
+            expires_at=submission.expires_at,
             progress=100,
             completed_tools=finished_tools,
             total_tools=total_tools,
@@ -141,6 +159,12 @@ async def get_submission_status(
     return SubmissionStatusResponse(
         submission_id=submission.id,
         status=submission.status,
+        filename=submission.filename,
+        mime=submission.mime,
+        size=submission.size,
+        sha256=submission.sha256,
+        created_at=submission.created_at,
+        expires_at=submission.expires_at,
         progress=progress,
         completed_tools=finished_tools,
         total_tools=total_tools,

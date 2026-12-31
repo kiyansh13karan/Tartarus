@@ -805,11 +805,18 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     # 404 on unknown submission
     assert client.get("/api/submissions/unknown").status_code == 404
 
-    # Queued -> 0%
+    # Queued -> 0% + submission upload metadata
     r1 = client.get("/api/submissions/sub-api")
     assert r1.status_code == 200
-    assert r1.json()["status"] == "queued"
-    assert r1.json()["progress"] == 0
+    body1 = r1.json()
+    assert body1["status"] == "queued"
+    assert body1["progress"] == 0
+    assert body1["filename"] == sub.filename
+    assert body1["mime"] == sub.mime
+    assert body1["size"] == sub.size
+    assert body1["sha256"] == sub.sha256
+    assert body1["created_at"]
+    assert body1["expires_at"]
 
     # Running with 1 of 2 finished -> 50%
     sub.status = "running"
@@ -838,8 +845,22 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     sub.status = "completed"
     r3 = client.get("/api/submissions/sub-api")
     assert r3.status_code == 200
-    assert r3.json()["status"] == "done"
-    assert r3.json()["progress"] == 100
+    body3 = r3.json()
+    assert body3["status"] == "done"
+    assert body3["progress"] == 100
+    assert body3["sha256"] == sub.sha256
+
+    # Failed with partial results -> preserves status="failed", metadata, and partial results
+    sub.status = "failed"
+    r_fail = client.get("/api/submissions/sub-api")
+    assert r_fail.status_code == 200
+    body_fail = r_fail.json()
+    assert body_fail["status"] == "failed"
+    assert body_fail["filename"] == sub.filename
+    assert body_fail["mime"] == sub.mime
+    assert body_fail["size"] == sub.size
+    assert body_fail["sha256"] == sub.sha256
+    assert len(body_fail["results"]) == 1
 
     # Past expires_at -> mapped to "expired" and hides results before TTL reaper deletes doc
     sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
@@ -847,6 +868,8 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r4.status_code == 200
     body4 = r4.json()
     assert body4["status"] == "expired"
+    assert body4["filename"] == sub.filename
+    assert body4["sha256"] == sub.sha256
     assert body4["progress"] == 0
     assert body4["completed_tools"] == 0
     assert body4["total_tools"] == 0

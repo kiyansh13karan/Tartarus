@@ -88,6 +88,26 @@ test('extractSubmissionSummaryMeta uses top-level submission API metadata and ig
   assert.equal(meta.sizeLabel, '2.0 KB');
   assert.equal(meta.sha256, realSha);
   assert.equal(meta.shortSha256, 'aaaaaaaa…aaaaaa');
+
+  const expiredMeta = extractSubmissionSummaryMeta(
+    {
+      submission_id: 'sub-expired-1',
+      status: 'expired',
+      filename: null,
+      mime: null,
+      size: null,
+      sha256: null,
+      created_at: null,
+      expires_at: null,
+      results: [],
+    },
+    'sub-expired-1',
+  );
+  assert.equal(expiredMeta.filename, 'Submission sub-expired-1');
+  assert.equal(expiredMeta.fileTypeLabel, null);
+  assert.equal(expiredMeta.sizeLabel, null);
+  assert.equal(expiredMeta.sha256, null);
+  assert.equal(expiredMeta.expiresLabel, 'Expired');
 });
 
 test('extractFlagsFromText and splitLineFlagSegments highlight flags without matching plain JSON', () => {

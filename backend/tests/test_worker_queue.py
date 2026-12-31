@@ -862,14 +862,20 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body_fail["sha256"] == sub.sha256
     assert len(body_fail["results"]) == 1
 
-    # Past expires_at -> mapped to "expired" and hides results before TTL reaper deletes doc
+    # Past expires_at -> mapped to "expired" and omits upload metadata & results
     sub.expires_at = datetime.now(UTC) - timedelta(seconds=1)
     r4 = client.get("/api/submissions/sub-api")
     assert r4.status_code == 200
     body4 = r4.json()
     assert body4["status"] == "expired"
-    assert body4["filename"] == sub.filename
-    assert body4["sha256"] == sub.sha256
+    assert body4["filename"] is None
+    assert body4["mime"] is None
+    assert body4["size"] is None
+    assert body4["sha256"] is None
+    assert body4["created_at"] is None
+    assert body4["expires_at"] is None
+    assert sub.filename not in r4.text
+    assert sub.sha256 not in r4.text
     assert body4["progress"] == 0
     assert body4["completed_tools"] == 0
     assert body4["total_tools"] == 0

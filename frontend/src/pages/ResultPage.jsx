@@ -18,6 +18,7 @@ import {
   useReducedMotion,
 } from 'motion/react';
 import BitPlaneViewer from '../components/BitPlaneViewer';
+import BrushProgressLoader from '../components/BrushProgressLoader';
 import samplePlanesImg from '../assets/planes.png';
 import ExtractedFilesPanel from '../components/results/ExtractedFilesPanel';
 import HexViewerPanel from '../components/results/HexViewerPanel';
@@ -30,7 +31,9 @@ import {
   normalizeToolResults,
 } from '../components/results/resultHelpers';
 import '../components/results/resultsDesign.css';
+import RateLimitedPage from './RateLimitedPage';
 import { usePageTitle } from '../hooks/usePageTitle';
+import { POLL_INTERVAL_MS, useSubmission } from '../hooks/useSubmission';
 import { ROUTES } from '../lib/routes';
 
 const RESULT_TABS = [
@@ -47,15 +50,11 @@ const LEGACY_TAB_MAP = {
   downloads: 'files',
 };
 
-const TERMINAL_STATUSES = new Set(['done', 'completed', 'failed', 'expired']);
-const TRANSIENT_HTTP_STATUSES = new Set([408, 429]);
-const POLL_INTERVAL_MS = 2000;
-const MAX_BACKOFF_MS = 16000;
-const MAX_TRANSIENT_RETRIES = 5;
-
-function isTransientHttpStatus(status) {
-  return status >= 500 || TRANSIENT_HTTP_STATUSES.has(status);
-}
+const CONNECTION_LABELS = {
+  sse: 'Live SSE',
+  reconnecting: 'Reconnecting…',
+  polling: `Polling (${POLL_INTERVAL_MS / 1000}s)`,
+};
 
 function normalizeTabParam(rawTab) {
   if (!rawTab) return 'tools';
@@ -75,122 +74,22 @@ export default function ResultPage() {
   const demoScenario =
     rawScenario === 'twenty' || rawScenario === 'empty' ? rawScenario : 'standard';
 
-  const [submission, setSubmission] = useState(null);
-  const [fetchState, setFetchState] = useState('loading');
-  const [errorDetail, setErrorDetail] = useState('');
-  const [transientNotice, setTransientNotice] = useState('');
-  const [reloadNonce, setReloadNonce] = useState(0);
+  const {
+    submission,
+    fetchState,
+    connectionMode,
+    errorDetail,
+    transientNotice,
+    rateLimit,
+    reportReadLimit,
+    retry,
+  } = useSubmission(id, { enabled: !demoMode });
 
   const tabRefs = useRef([]);
   const prevTabIndexRef = useRef(
     RESULT_TABS.findIndex((tab) => tab.id === activeTab),
   );
   const [slideDirection, setSlideDirection] = useState(1);
-
-  useEffect(() => {
-    if (!id || demoMode) return undefined;
-
-    let cancelled = false;
-    let pollTimer = null;
-    let activeController = null;
-    let transientFailures = 0;
-
-    const schedulePoll = (delayMs = POLL_INTERVAL_MS) => {
-      if (cancelled) return;
-      pollTimer = window.setTimeout(() => {
-        if (!cancelled) {
-          fetchSubmission(true);
-        }
-      }, delayMs);
-    };
-
-    const handleTransientFailure = (reason) => {
-      transientFailures += 1;
-      if (transientFailures <= MAX_TRANSIENT_RETRIES) {
-        const backoffMs = Math.min(
-          POLL_INTERVAL_MS * 2 ** (transientFailures - 1),
-          MAX_BACKOFF_MS,
-        );
-        const seconds = Math.round(backoffMs / 1000);
-        setTransientNotice(
-          `${reason} Retrying automatically in ${seconds}s (attempt ${transientFailures}/${MAX_TRANSIENT_RETRIES})…`,
-        );
-        schedulePoll(backoffMs);
-        return;
-      }
-      setTransientNotice('');
-      setErrorDetail(`${reason} Automatic retries exhausted.`);
-      setFetchState('error');
-    };
-
-    async function fetchSubmission(isPoll = false) {
-      if (!isPoll) {
-        setFetchState('loading');
-        setErrorDetail('');
-        setTransientNotice('');
-      }
-
-      activeController?.abort();
-      const controller = new AbortController();
-      activeController = controller;
-
-      try {
-        const res = await fetch(`/api/submissions/${encodeURIComponent(id)}`, {
-          signal: controller.signal,
-        });
-        if (cancelled) return;
-
-        if (!res.ok) {
-          let detail = `Server returned HTTP ${res.status}.`;
-          try {
-            const payload = await res.json();
-            if (payload?.detail && typeof payload.detail === 'string') {
-              detail = payload.detail;
-            }
-          } catch {
-            // Keep default HTTP error message when response is not JSON.
-          }
-
-          if (isTransientHttpStatus(res.status)) {
-            handleTransientFailure(detail);
-            return;
-          }
-
-          setSubmission(null);
-          setTransientNotice('');
-          setErrorDetail(detail);
-          setFetchState(res.status === 404 ? 'not_found' : 'error');
-          return;
-        }
-
-        const data = await res.json();
-        if (cancelled) return;
-
-        transientFailures = 0;
-        setSubmission(data);
-        setErrorDetail('');
-        setTransientNotice('');
-        setFetchState('loaded');
-
-        if (!TERMINAL_STATUSES.has(data?.status)) {
-          schedulePoll(POLL_INTERVAL_MS);
-        }
-      } catch (err) {
-        if (cancelled || err?.name === 'AbortError') return;
-        handleTransientFailure(err?.message || 'Temporary network error.');
-      }
-    }
-
-    fetchSubmission(false);
-
-    return () => {
-      cancelled = true;
-      if (pollTimer !== null) {
-        window.clearTimeout(pollTimer);
-      }
-      activeController?.abort();
-    };
-  }, [id, demoMode, reloadNonce]);
 
   const effectiveSubmission = useMemo(() => {
     if (demoMode) {
@@ -242,11 +141,6 @@ export default function ResultPage() {
   );
 
   const handleSetDemoMode = (enabled) => {
-    if (enabled) {
-      setSubmission(null);
-      setErrorDetail('');
-      setTransientNotice('');
-    }
     const next = new URLSearchParams(searchParams);
     if (enabled) {
       next.set('demo', '1');
@@ -266,10 +160,6 @@ export default function ResultPage() {
       next.set('scenario', nextScenario);
     }
     setSearchParams(next, { replace: true });
-  };
-
-  const handleRetryFetch = () => {
-    setReloadNonce((n) => n + 1);
   };
 
   const handleTabKeyDown = (e, index) => {
@@ -310,10 +200,16 @@ export default function ResultPage() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSelectTab]);
 
+  if (rateLimit && !rateLimit.retryArtifact) {
+    return <RateLimitedPage limit={rateLimit} onRetry={retry} />;
+  }
+
   const isPending =
     !demoMode &&
     fetchState === 'loaded' &&
     (effectiveSubmission?.status === 'queued' || effectiveSubmission?.status === 'running');
+
+  const connectionLabel = isPending ? CONNECTION_LABELS[connectionMode] || null : null;
 
   const tabCounts = {
     tools: normalizedTools.length,
@@ -387,8 +283,13 @@ export default function ResultPage() {
 
     if (isPending && !bitPlanesResult) {
       return (
-        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-line bg-paper-raised p-10 text-center">
-          <Loader2 className="h-6 w-6 animate-spin text-crimson" aria-hidden="true" />
+        <div className="flex flex-col items-center justify-center gap-4 rounded-2xl border border-line bg-paper-raised p-10 text-center">
+          <BrushProgressLoader
+            completedTools={effectiveSubmission?.completed_tools ?? 0}
+            totalTools={effectiveSubmission?.total_tools ?? 0}
+            progress={effectiveSubmission?.progress ?? 0}
+            size={180}
+          />
           <div className="space-y-1">
             <p className="text-sm font-semibold text-ink">
               {effectiveSubmission?.status === 'queued'
@@ -396,9 +297,9 @@ export default function ResultPage() {
                 : 'Generating bit planes and colour remaps…'}
             </p>
             <p className="text-xs text-ink-muted">
-              Polling automatically every {POLL_INTERVAL_MS / 1000}s (
-              {effectiveSubmission?.completed_tools ?? 0}/{effectiveSubmission?.total_tools ?? 0}{' '}
-              tools finished · {effectiveSubmission?.progress ?? 0}%).
+              Updating live as analyzers finish ({effectiveSubmission?.completed_tools ?? 0}/
+              {effectiveSubmission?.total_tools ?? 0} tools finished ·{' '}
+              {effectiveSubmission?.progress ?? 0}%).
             </p>
           </div>
         </div>
@@ -434,17 +335,27 @@ export default function ResultPage() {
       );
     }
 
-    return <BitPlaneViewer toolResult={bitPlanesResult} submissionId={id} />;
+    return (
+      <BitPlaneViewer
+        key={id}
+        toolResult={bitPlanesResult}
+        submissionId={id}
+        onRateLimit={reportReadLimit}
+        suspended={Boolean(rateLimit)}
+      />
+    );
   };
 
   // Loading state before first payload
   if (!demoMode && fetchState === 'loading') {
     return (
-      <section className="space-y-6">
+      <section className="space-y-6" hidden={Boolean(rateLimit)}>
         <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-line bg-paper-raised p-12 text-center">
           <Loader2 className="h-7 w-7 animate-spin text-crimson" aria-hidden="true" />
           <div className="space-y-1">
-            <h1 className="font-sans text-xl font-semibold text-ink">Loading analysis results…</h1>
+            <h1 className="font-sans text-xl font-semibold text-ink">
+              Connecting to live analysis stream…
+            </h1>
             <p className="text-sm text-ink-muted">
               Fetching submission <span className="font-mono text-ink">{id}</span> from Tartarus.
             </p>
@@ -457,7 +368,7 @@ export default function ResultPage() {
   // Error or 404 state (when not in demoMode)
   if (!demoMode && (fetchState === 'not_found' || fetchState === 'error')) {
     return (
-      <section className="space-y-6">
+      <section className="space-y-6" hidden={Boolean(rateLimit)}>
         <div
           role="alert"
           className="space-y-4 rounded-2xl border border-crimson/40 bg-paper-raised p-6 sm:p-8"
@@ -478,7 +389,7 @@ export default function ResultPage() {
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 pt-1">
-            <button type="button" onClick={handleRetryFetch} className="btn btn-primary btn-sm">
+            <button type="button" onClick={retry} className="btn btn-primary btn-sm">
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Retry
             </button>
@@ -499,9 +410,9 @@ export default function ResultPage() {
     );
   }
 
-  return (
+  const resultView = (
     <MotionConfig reducedMotion="user">
-      <section className="space-y-6">
+      <section className="space-y-6" hidden={Boolean(rateLimit)}>
         {/* Summary Header & Captured Seal Verdict Banner */}
         <ResultSummaryHeader
           submissionId={id}
@@ -513,9 +424,11 @@ export default function ResultPage() {
           onExitDemo={() => handleSetDemoMode(false)}
           onOpenBitPlanes={() => handleSelectTab('bit-planes')}
           isPending={isPending}
+          connectionMode={connectionMode}
+          connectionLabel={connectionLabel}
         />
 
-        {/* Transient Network Retry Banner */}
+        {/* Transient Network / Reconnect / Polling Fallback Notice */}
         {!demoMode && transientNotice && (
           <div
             role="status"
@@ -526,41 +439,44 @@ export default function ResultPage() {
               <Loader2 className="h-4 w-4 shrink-0 animate-spin text-gold" aria-hidden="true" />
               <span>{transientNotice}</span>
             </div>
-            <button
-              type="button"
-              onClick={handleRetryFetch}
-              className="btn btn-outline btn-sm h-7 px-2.5"
-            >
+            <button type="button" onClick={retry} className="btn btn-outline btn-sm h-7 px-2.5">
               <RefreshCw className="h-3 w-3" aria-hidden="true" />
               Retry now
             </button>
           </div>
         )}
 
-        {/* Live Progress Bar while Queued or Running */}
+        {/* Live Enso Brush-Circle Progress Card while Queued or Running */}
         {isPending && (
           <div
             role="status"
             aria-live="polite"
-            className="space-y-2 rounded-xl border border-line bg-paper-raised p-4"
+            className="flex flex-col items-center gap-6 rounded-2xl border border-line bg-paper-raised p-6 sm:flex-row sm:items-center"
           >
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="font-semibold text-ink">
+            <BrushProgressLoader
+              completedTools={effectiveSubmission?.completed_tools ?? 0}
+              totalTools={effectiveSubmission?.total_tools ?? 0}
+              progress={effectiveSubmission?.progress ?? 0}
+              size={156}
+            />
+            <div className="w-full flex-1 space-y-2 text-center sm:text-left">
+              <p className="text-base font-semibold text-ink">
                 {effectiveSubmission?.status === 'queued'
-                  ? 'Queued — waiting for worker…'
-                  : 'Analysis in progress — updating automatically'}
-              </span>
-              <span className="font-mono tabular-nums text-ink-muted">
-                {effectiveSubmission?.completed_tools ?? 0}/
-                {effectiveSubmission?.total_tools ?? 0} tools ·{' '}
-                {effectiveSubmission?.progress ?? 0}%
-              </span>
-            </div>
-            <div className="h-2 w-full overflow-hidden rounded-full bg-paper-high">
-              <div
-                className="h-full rounded-full bg-crimson transition-all duration-300"
-                style={{ width: `${Math.max(4, effectiveSubmission?.progress ?? 0)}%` }}
-              />
+                  ? 'Queued — waiting for analysis worker…'
+                  : 'Analysis running — tool cards fill in live'}
+              </p>
+              <p className="text-sm text-ink-muted">
+                {effectiveSubmission?.completed_tools ?? 0} of{' '}
+                {effectiveSubmission?.total_tools ?? 0} analyzers finished (
+                {effectiveSubmission?.progress ?? 0}%). Results stream in automatically without
+                refreshing the page.
+              </p>
+              <div className="h-2 w-full overflow-hidden rounded-full bg-paper-high">
+                <div
+                  className="h-full rounded-full bg-crimson transition-all duration-300"
+                  style={{ width: `${Math.max(4, effectiveSubmission?.progress ?? 0)}%` }}
+                />
+              </div>
             </div>
           </div>
         )}
@@ -682,5 +598,12 @@ export default function ResultPage() {
         </AnimatePresence>
       </section>
     </MotionConfig>
+  );
+
+  return (
+    <>
+      {rateLimit?.retryArtifact && <RateLimitedPage limit={rateLimit} onRetry={retry} />}
+      {resultView}
+    </>
   );
 }

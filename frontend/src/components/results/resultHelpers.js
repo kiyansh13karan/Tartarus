@@ -250,6 +250,19 @@ export function buildArtifactDownloadUrl(submissionId, relativePath) {
  * strictly from top-level submission API fields so analyzer metadata cannot spoof upload details.
  */
 export function extractSubmissionSummaryMeta(submission, submissionId) {
+  if (submission?.status === 'expired') {
+    return {
+      filename: `Submission ${submissionId}`,
+      fileTypeLabel: null,
+      sizeLabel: null,
+      dimensions: null,
+      sha256: null,
+      shortSha256: null,
+      expiresLabel: 'Expired',
+      previewUrl: null,
+    };
+  }
+
   const filename =
     (typeof submission?.filename === 'string' && submission.filename.trim()) ||
     `Submission ${submissionId}`;

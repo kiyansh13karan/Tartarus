@@ -8,6 +8,7 @@ import {
   FlaskConical,
   Layers,
   Loader2,
+  Radio,
   Share2,
   ShieldCheck,
   Upload,
@@ -40,6 +41,8 @@ export default function ResultSummaryHeader({
   onExitDemo,
   onOpenBitPlanes,
   isPending,
+  connectionMode,
+  connectionLabel,
 }) {
   const [copiedSha, setCopiedSha] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
@@ -152,6 +155,17 @@ export default function ResultSummaryHeader({
               <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-paper-high px-2.5 py-0.5 font-mono text-xs text-ink">
                 <Loader2 className="h-3 w-3 animate-spin text-crimson" aria-hidden="true" />
                 {verdict.sealWord}
+              </span>
+            )}
+            {connectionLabel && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-paper-raised px-2.5 py-0.5 font-mono text-xs text-ink-muted">
+                <Radio
+                  className={`h-3 w-3 ${
+                    connectionMode === 'sse' ? 'text-green' : 'text-gold'
+                  }`}
+                  aria-hidden="true"
+                />
+                {connectionLabel}
               </span>
             )}
           </div>

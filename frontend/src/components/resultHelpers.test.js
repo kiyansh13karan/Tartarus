@@ -11,7 +11,7 @@ import {
   normalizeToolResults,
   resolveAnalyzerStatus,
   splitLineFlagSegments,
-} from './resultHelpers.js';
+} from './results/resultHelpers.js';
 
 test('resolveAnalyzerStatus maps all 5 tool statuses cleanly', () => {
   assert.equal(
@@ -93,12 +93,12 @@ test('extractSubmissionSummaryMeta uses top-level submission API metadata and ig
     {
       submission_id: 'sub-expired-1',
       status: 'expired',
-      filename: null,
-      mime: null,
-      size: null,
-      sha256: null,
-      created_at: null,
-      expires_at: null,
+      filename: 'secret.png',
+      mime: 'image/png',
+      size: 2048,
+      sha256: realSha,
+      created_at: new Date().toISOString(),
+      expires_at: new Date().toISOString(),
       results: [],
     },
     'sub-expired-1',

@@ -8,8 +8,10 @@ import {
   extractFlagsFromText,
   extractSubmissionSummaryMeta,
   formatToolOutput,
+  getLocalSubmissionFilename,
   normalizeToolResults,
   resolveAnalyzerStatus,
+  saveLocalSubmissionFilename,
   splitLineFlagSegments,
 } from './results/resultHelpers.js';
 
@@ -52,48 +54,63 @@ test('resolveAnalyzerStatus maps all 5 tool statuses cleanly', () => {
   );
 });
 
-test('extractSubmissionSummaryMeta uses top-level submission API metadata and ignores analyzer spoofing', () => {
+test('extractSubmissionSummaryMeta uses local session filename, neutral shared fallback, and ignores spoofing', () => {
   const realSha = 'a'.repeat(64);
-  const meta = extractSubmissionSummaryMeta(
-    {
-      submission_id: 'sub-real-1',
-      status: 'done',
-      filename: 'evidence.png',
-      mime: 'image/png',
-      size: 2048,
-      sha256: realSha,
-      expires_at: new Date(Date.now() + 90 * 60000).toISOString(),
-      results: [
-        {
-          tool: 'exif_strings',
-          status: 'ok',
-          summary: 'Comment',
-          output: {
-            analyzer_status: 'nothing',
-            meta: {
-              filename: 'spoofed.jpg',
-              mime: 'image/jpeg',
-              size_bytes: 999999,
-              sha256: 'f'.repeat(64),
-            },
+  const baseSubmission = {
+    submission_id: 'sub-real-1',
+    status: 'done',
+    mime: 'image/png',
+    size: 2048,
+    sha256: realSha,
+    expires_at: new Date(Date.now() + 90 * 60000).toISOString(),
+    results: [
+      {
+        tool: 'exif_strings',
+        status: 'ok',
+        summary: 'Comment',
+        output: {
+          analyzer_status: 'nothing',
+          meta: {
+            filename: 'spoofed.jpg',
+            mime: 'image/jpeg',
+            size_bytes: 999999,
+            sha256: 'f'.repeat(64),
           },
         },
-      ],
-    },
+      },
+    ],
+  };
+
+  // Uploader sees their own session filename cleanly
+  const uploaderMeta = extractSubmissionSummaryMeta(baseSubmission, 'sub-real-1', {
+    localFilename: 'evidence.png',
+  });
+  assert.equal(uploaderMeta.filename, 'evidence.png');
+  assert.equal(uploaderMeta.fileTypeLabel, 'image/png');
+  assert.equal(uploaderMeta.sizeLabel, '2.0 KB');
+  assert.equal(uploaderMeta.sha256, realSha);
+  assert.equal(uploaderMeta.shortSha256, 'aaaaaaaa…aaaaaa');
+
+  // Shared report viewer without local session filename gets neutral fallback
+  const sharedMeta = extractSubmissionSummaryMeta(
+    { ...baseSubmission, filename: 'should-not-leak.png' },
     'sub-real-1',
   );
+  assert.equal(sharedMeta.filename, 'Shared submission');
+  assert.equal(sharedMeta.sha256, realSha);
 
-  assert.equal(meta.filename, 'evidence.png');
-  assert.equal(meta.fileTypeLabel, 'image/png');
-  assert.equal(meta.sizeLabel, '2.0 KB');
-  assert.equal(meta.sha256, realSha);
-  assert.equal(meta.shortSha256, 'aaaaaaaa…aaaaaa');
+  // Demo mode explicitly allows fixture filename
+  const demoMeta = extractSubmissionSummaryMeta(
+    { ...baseSubmission, filename: 'challenge.png' },
+    'sub-demo',
+    { allowSubmissionFilename: true },
+  );
+  assert.equal(demoMeta.filename, 'challenge.png');
 
   const expiredMeta = extractSubmissionSummaryMeta(
     {
       submission_id: 'sub-expired-1',
       status: 'expired',
-      filename: 'secret.png',
       mime: 'image/png',
       size: 2048,
       sha256: realSha,
@@ -102,12 +119,53 @@ test('extractSubmissionSummaryMeta uses top-level submission API metadata and ig
       results: [],
     },
     'sub-expired-1',
+    { localFilename: 'secret.png' },
   );
-  assert.equal(expiredMeta.filename, 'Submission sub-expired-1');
+  assert.equal(expiredMeta.filename, 'Expired submission');
   assert.equal(expiredMeta.fileTypeLabel, null);
   assert.equal(expiredMeta.sizeLabel, null);
   assert.equal(expiredMeta.sha256, null);
   assert.equal(expiredMeta.expiresLabel, 'Expired');
+});
+
+test('duplicate uploads in separate browser sessions keep filenames local and isolated', () => {
+  const createMemoryStorage = () => {
+    const store = new Map();
+    return {
+      getItem: (key) => (store.has(key) ? store.get(key) : null),
+      setItem: (key, val) => store.set(key, String(val)),
+    };
+  };
+
+  const uploaderAStorage = createMemoryStorage();
+  const uploaderBStorage = createMemoryStorage();
+  const sharedViewerStorage = createMemoryStorage();
+
+  saveLocalSubmissionFilename('sub-dup-1', 'alice-secret.png', uploaderAStorage);
+  saveLocalSubmissionFilename('sub-dup-1', 'bob-other.png', uploaderBStorage);
+
+  const apiPayload = {
+    submission_id: 'sub-dup-1',
+    status: 'done',
+    mime: 'image/png',
+    size: 4096,
+    sha256: 'b'.repeat(64),
+    results: [],
+  };
+
+  const metaA = extractSubmissionSummaryMeta(apiPayload, 'sub-dup-1', {
+    localFilename: getLocalSubmissionFilename('sub-dup-1', uploaderAStorage),
+  });
+  const metaB = extractSubmissionSummaryMeta(apiPayload, 'sub-dup-1', {
+    localFilename: getLocalSubmissionFilename('sub-dup-1', uploaderBStorage),
+  });
+  const metaShared = extractSubmissionSummaryMeta(apiPayload, 'sub-dup-1', {
+    localFilename: getLocalSubmissionFilename('sub-dup-1', sharedViewerStorage),
+  });
+
+  assert.equal(metaA.filename, 'alice-secret.png');
+  assert.equal(metaB.filename, 'bob-other.png');
+  assert.equal(metaShared.filename, 'Shared submission');
 });
 
 test('extractFlagsFromText and splitLineFlagSegments highlight flags without matching plain JSON', () => {

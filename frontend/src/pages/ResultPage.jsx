@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Binary,
@@ -28,6 +28,7 @@ import {
   buildDemoSubmission,
   computeOverallVerdict,
   extractSubmissionSummaryMeta,
+  getLocalSubmissionFilename,
   normalizeToolResults,
 } from '../components/results/resultHelpers';
 import '../components/results/resultsDesign.css';
@@ -64,6 +65,7 @@ function normalizeTabParam(rawTab) {
 
 export default function ResultPage() {
   const { id } = useParams();
+  const location = useLocation();
   const [searchParams, setSearchParams] = useSearchParams();
   const shouldReduceMotion = useReducedMotion();
   usePageTitle(`Result ${id}`);
@@ -103,9 +105,25 @@ export default function ResultPage() {
     [effectiveSubmission],
   );
 
+  const localFilename = useMemo(() => {
+    if (demoMode) return null;
+    const navState = location.state;
+    const stateFilename =
+      navState &&
+      typeof navState.filename === 'string' &&
+      (!navState.uploadResult?.submission_id || navState.uploadResult.submission_id === id)
+        ? navState.filename
+        : null;
+    return stateFilename || getLocalSubmissionFilename(id);
+  }, [demoMode, id, location.state]);
+
   const summaryMeta = useMemo(
-    () => extractSubmissionSummaryMeta(effectiveSubmission, id),
-    [effectiveSubmission, id],
+    () =>
+      extractSubmissionSummaryMeta(effectiveSubmission, id, {
+        localFilename,
+        allowSubmissionFilename: demoMode,
+      }),
+    [effectiveSubmission, id, localFilename, demoMode],
   );
 
   const verdict = useMemo(

@@ -26,7 +26,6 @@ class SubmissionStatusResponse(BaseModel):
 
     submission_id: str
     status: PublicSubmissionStatus
-    filename: str | None = None
     mime: str | None = None
     size: int | None = Field(default=None, ge=0)
     sha256: str | None = None
@@ -134,7 +133,6 @@ async def get_submission_status(
         return SubmissionStatusResponse(
             submission_id=submission.id,
             status="done",
-            filename=submission.filename,
             mime=submission.mime,
             size=submission.size,
             sha256=submission.sha256,
@@ -153,7 +151,6 @@ async def get_submission_status(
     return SubmissionStatusResponse(
         submission_id=submission.id,
         status=submission.status,
-        filename=submission.filename,
         mime=submission.mime,
         size=submission.size,
         sha256=submission.sha256,

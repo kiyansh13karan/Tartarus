@@ -811,13 +811,14 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     # 404 on unknown submission
     assert client.get("/api/submissions/unknown").status_code == 404
 
-    # Queued -> 0% + submission upload metadata
+    # Queued -> 0% + upload metadata (without leaking original filename)
     r1 = client.get("/api/submissions/sub-api")
     assert r1.status_code == 200
     body1 = r1.json()
     assert body1["status"] == "queued"
     assert body1["progress"] == 0
-    assert body1["filename"] == sub.filename
+    assert "filename" not in body1
+    assert sub.filename not in r1.text
     assert body1["mime"] == sub.mime
     assert body1["size"] == sub.size
     assert body1["sha256"] == sub.sha256
@@ -855,14 +856,17 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert body3["status"] == "done"
     assert body3["progress"] == 100
     assert body3["sha256"] == sub.sha256
+    assert "filename" not in body3
+    assert sub.filename not in r3.text
 
-    # Failed with partial results -> preserves status="failed", metadata, and partial results
+    # Failed with partial results -> preserves status="failed", metadata (no filename), and partial results
     sub.status = "failed"
     r_fail = client.get("/api/submissions/sub-api")
     assert r_fail.status_code == 200
     body_fail = r_fail.json()
     assert body_fail["status"] == "failed"
-    assert body_fail["filename"] == sub.filename
+    assert "filename" not in body_fail
+    assert sub.filename not in r_fail.text
     assert body_fail["mime"] == sub.mime
     assert body_fail["size"] == sub.size
     assert body_fail["sha256"] == sub.sha256
@@ -874,7 +878,7 @@ def test_get_submission_status_api_states_and_progress(tmp_path: Path) -> None:
     assert r4.status_code == 200
     body4 = r4.json()
     assert body4["status"] == "expired"
-    assert body4["filename"] is None
+    assert "filename" not in body4
     assert body4["mime"] is None
     assert body4["size"] is None
     assert body4["sha256"] is None

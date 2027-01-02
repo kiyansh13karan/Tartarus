@@ -245,14 +245,78 @@ export function buildArtifactDownloadUrl(submissionId, relativePath) {
   return `/api/submissions/${encodeURIComponent(submissionId)}/files/${encodedPath}`;
 }
 
+export const SUBMISSION_FILENAMES_STORAGE_KEY = 'tartarus:submission-filenames';
+const MAX_LOCAL_FILENAMES = 50;
+
+function getDefaultSessionStorage() {
+  if (typeof window === 'undefined') return null;
+  try {
+    return window.sessionStorage || null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Persist an uploaded filename in sessionStorage scoped strictly to this browser session.
+ */
+export function saveLocalSubmissionFilename(
+  submissionId,
+  filename,
+  storage = getDefaultSessionStorage(),
+) {
+  if (!storage || typeof submissionId !== 'string' || !submissionId.trim()) return;
+  if (typeof filename !== 'string' || !filename.trim()) return;
+
+  try {
+    const raw = storage.getItem(SUBMISSION_FILENAMES_STORAGE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    const map = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { ...parsed } : {};
+    delete map[submissionId];
+    map[submissionId] = filename.trim();
+
+    const entries = Object.entries(map);
+    const trimmed =
+      entries.length > MAX_LOCAL_FILENAMES
+        ? Object.fromEntries(entries.slice(entries.length - MAX_LOCAL_FILENAMES))
+        : map;
+
+    storage.setItem(SUBMISSION_FILENAMES_STORAGE_KEY, JSON.stringify(trimmed));
+  } catch {
+    // Ignore storage quota / privacy mode errors gracefully.
+  }
+}
+
+/**
+ * Retrieve the uploader's local filename from sessionStorage (returns null for shared links).
+ */
+export function getLocalSubmissionFilename(
+  submissionId,
+  storage = getDefaultSessionStorage(),
+) {
+  if (!storage || typeof submissionId !== 'string' || !submissionId.trim()) return null;
+  try {
+    const raw = storage.getItem(SUBMISSION_FILENAMES_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    const value = parsed?.[submissionId];
+    return typeof value === 'string' && value.trim() ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Extract summary metadata (filename, mime, dimensions, size, sha256, expiry)
- * strictly from top-level submission API fields so analyzer metadata cannot spoof upload details.
+ * strictly from uploader session state + top-level submission API fields.
+ * Shared reports never expose another uploader's filename and use a neutral fallback.
  */
-export function extractSubmissionSummaryMeta(submission, submissionId) {
+export function extractSubmissionSummaryMeta(submission, submissionId, options = {}) {
+  const { localFilename = null, allowSubmissionFilename = false } = options;
+
   if (submission?.status === 'expired') {
     return {
-      filename: `Submission ${submissionId}`,
+      filename: 'Expired submission',
       fileTypeLabel: null,
       sizeLabel: null,
       dimensions: null,
@@ -263,9 +327,16 @@ export function extractSubmissionSummaryMeta(submission, submissionId) {
     };
   }
 
-  const filename =
-    (typeof submission?.filename === 'string' && submission.filename.trim()) ||
-    `Submission ${submissionId}`;
+  const sessionName =
+    typeof localFilename === 'string' && localFilename.trim() ? localFilename.trim() : null;
+  const demoName =
+    allowSubmissionFilename &&
+    typeof submission?.filename === 'string' &&
+    submission.filename.trim()
+      ? submission.filename.trim()
+      : null;
+
+  const filename = sessionName || demoName || 'Shared submission';
 
   const mime =
     (typeof submission?.mime === 'string' && submission.mime.trim()) ||
